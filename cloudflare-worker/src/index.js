@@ -34,8 +34,10 @@ export default {
     if (request.method !== "GET") return json({ ok: false, error: "method_not_allowed" }, 405);
 
     const url = new URL(request.url);
+    const apiKey = env.YOUTUBE_API_KEY;
 
     if (url.pathname === "/videos") {
+      if (!apiKey) return json({ ok: false, error: "server_api_key_missing" }, 500);
       const rawIds = (url.searchParams.get("channelIds") || "").split(",").map((id) => id.trim()).filter(Boolean);
       const channelIds = [...new Set(rawIds)].filter((id) => /^UC[A-Za-z0-9_-]{10,}$/.test(id)).slice(0, 20);
       if (!channelIds.length) return json({ ok: false, error: "approved_channel_ids_required" }, 400);
@@ -145,7 +147,6 @@ export default {
       });
     }
 
-    const apiKey = env.YOUTUBE_API_KEY;
     if (!apiKey) return json({ ok: false, error: "server_api_key_missing" }, 500);
 
     const query = (url.searchParams.get("q") || "").trim();
