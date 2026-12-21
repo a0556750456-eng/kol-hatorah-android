@@ -575,23 +575,6 @@ private fun SettingsScreen(
             Text("התאמה אישית של קול הרב", color = Muted, fontSize = 13.sp)
         }
         item {
-            SettingsSection("חיבור YouTube רשמי", "מפתח YouTube Data API v3 · נשמר מקומית במכשיר") {
-                OutlinedTextField(
-                    value = apiKey, onValueChange = onApiKey, modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("מפתח YouTube Data API v3") },
-                    singleLine = true,
-                    visualTransformation = if (showKey) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showKey = !showKey }) {
-                            Icon(if (showKey) Icons.Default.VisibilityOff else Icons.Default.Visibility, null)
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
-                )
-                Text("המפתח נשמר מקומית במכשיר. אין להעלות מפתח אמיתי למאגר GitHub.", color = Muted, fontSize = 11.sp)
-            }
-        }
-        item {
             SettingsSection("שירות חיפוש רבנים", "אפשר לבחור שירות אחד בכל פעם. תנאי הסינון נשארים קבועים.") {
                 ChoiceRow(
                     listOf("YouTube רשמי", "Monid", "Invidious", "Cloudflare"),
