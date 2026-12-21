@@ -192,8 +192,8 @@ private fun HomeScreen(
     fun loadCategory(category: Int) {
         selectedCategory = category
         videos = emptyList()
-        if (workerUrl.isBlank()) {
-            status = "כדי לטעון שיעורים, יש לחבר פעם אחת Worker של YouTube בהגדרות. לאחר החיבור התוכן ייטען לפי הרבנים שאישרת בלבד."
+        if (workerUrl.isBlank() || !workerUrl.trim().startsWith("https://")) {
+            status = "כדי לטעון שיעורים, יש להזין כתובת HTTPS תקינה של Worker בהגדרות. התוכן ייטען רק מהערוצים שאישרת."
             return
         }
         val channelIds = rabbis.map { it.channelId }.filter { it.startsWith("UC") }.distinct()
@@ -405,13 +405,17 @@ private fun AddRabbiScreen(
                 message = "מחפש ערוצים שעומדים בכללי הסינון..."
                 scope.launch {
                     val found = withContext(Dispatchers.IO) {
-                        val normalizedQuery = query.trim().let { if (it.startsWith("הרב")) it else "הרב $it" }
-                        when (searchProvider) {
-                            "cloudflare" -> searchWithCloudflare(cloudflareWorkerUrl, normalizedQuery)
-                            "monid" -> searchWithMonid(monidKey, normalizedQuery)
-                            "invidious" -> searchWithInvidious(invidiousUrl, normalizedQuery)
-                            "youtube" -> searchIsraeliRabbiChannels(apiKey, normalizedQuery)
-                            else -> searchIsraeliRabbisAutomatically(query)
+                        runCatching {
+                            val normalizedQuery = query.trim().let { if (it.startsWith("הרב")) it else "הרב $it" }
+                            when (searchProvider) {
+                                "cloudflare" -> searchWithCloudflare(cloudflareWorkerUrl, normalizedQuery)
+                                "monid" -> searchWithMonid(monidKey, normalizedQuery)
+                                "invidious" -> searchWithInvidious(invidiousUrl, normalizedQuery)
+                                "youtube" -> searchIsraeliRabbiChannels(apiKey, normalizedQuery)
+                                else -> searchIsraeliRabbisAutomatically(query)
+                            }
+                        }.getOrElse { error ->
+                            emptyList<Rabbi>() to "החיפוש נכשל: ${error.message ?: "שגיאת חיבור"}. אפשר לנסות שוב."
                         }
                     }
                     results = found.first
