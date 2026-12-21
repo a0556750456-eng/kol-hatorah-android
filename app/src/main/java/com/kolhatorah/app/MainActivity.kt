@@ -342,7 +342,7 @@ private fun SettingsScreen(
             }
         }
         item {
-            SettingsSection("איכות הפעלה", "איכות וידאו") {
+            SettingsSection("איכות הפעלה", "ברירת מחדל: אוטומטית · ניתן לשנות בכל עת") {
                 ChoiceRow(listOf("אוטומטית", "רגילה", "גבוהה"), videoQuality, onVideoQuality)
                 Divider(color = Panel2)
                 Text("איכות שמע", color = Cream, fontWeight = FontWeight.Medium)
@@ -350,7 +350,7 @@ private fun SettingsScreen(
                 Divider(color = Panel2)
                 Text("הפעלת הרצאות", color = Cream, fontWeight = FontWeight.Medium)
                 ChoiceRow(listOf("וידאו", "אודיו", "בחירה בכל סרטון"), playbackMode, onPlaybackMode)
-                Text("האפשרויות בפועל תלויות בנגן YouTube ובתמיכתו.", color = Muted, fontSize = 11.sp)
+                Text("באפשרות אוטומטית הנגן מתאים את האיכות לחיבור ולמכשיר. בחירה ידנית תישמר כהעדפה, אך הנגן עשוי להגביל אותה.", color = Muted, fontSize = 11.sp)
             }
         }
         item {
