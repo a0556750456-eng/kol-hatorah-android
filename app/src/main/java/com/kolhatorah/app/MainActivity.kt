@@ -457,9 +457,28 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
         }
     }
 
+    // Fallback: search YouTube's own public results page when public Invidious
+    // instances are unavailable. No third-party search server or API key is needed.
+    if (candidateIds.size < 8) {
+        runCatching {
+            val searchUrl = URL("https://www.youtube.com/results?search_query=" +
+                java.net.URLEncoder.encode(cleanQuery, "UTF-8"))
+            val html = readApiWithTimeout(searchUrl, 8000, 10000)
+            val initialData = extractYtInitialData(html)
+                ?: throw IllegalStateException("YouTube לא החזיר נתוני חיפוש קריאים")
+            collectYouTubeChannelCandidates(initialData).forEach { (name, id) ->
+                if (candidateIds.size < 8 && name.startsWith("הרב") &&
+                    id.startsWith("UC") && id.length > 10) {
+                    candidateIds.putIfAbsent(id, name)
+                }
+            }
+        }.onFailure { failures.add("YouTube Search: " + (it.message ?: "לא זמין")) }
+    }
+
     if (candidateIds.isEmpty()) {
-        return emptyList<Rabbi>() to if (failures.size == trustedInstances.size) {
-            "שירותי החיפוש הציבוריים אינם זמינים כרגע. אפשר לנסות שוב מאוחר יותר."
+        val onlyPublicInstancesFailed = failures.size >= trustedInstances.size
+        return emptyList<Rabbi>() to if (onlyPublicInstancesFailed) {
+            "לא הצלחנו לקבל תוצאות משרתי החיפוש או מחיפוש YouTube הישיר. ייתכן ש-YouTube חוסם כרגע בקשות אוטומטיות. לא אושרו ערוצים."
         } else {
             "לא נמצאו ערוצים מתאימים. ערוצים ללא מדינת ישראל מפורשת אינם מוצגים."
         }
@@ -500,6 +519,36 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
         "נמצאו " + results.size + " ערוצים מאומתים מתוך " + checked +
             " שנבדקו. אפשר לאשר את הרבנים מהרשימה."
     }
+}
+
+private fun collectYouTubeChannelCandidates(root: JSONObject): List<Pair<String, String>> {
+    val found = linkedMapOf<String, String>()
+    fun walk(value: Any?) {
+        when (value) {
+            is JSONObject -> {
+                // YouTube search results expose channelRenderer objects with a
+                // browseId and a title. Ignore video renderers and other entities.
+                val browseId = value.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty()
+                    .ifBlank { value.optString("channelId") }
+                val titleObject = value.optJSONObject("title")
+                val title = titleObject?.optString("simpleText").orEmpty().ifBlank {
+                    titleObject?.optJSONArray("runs")?.let { runs ->
+                        (0 until runs.length()).mapNotNull { runs.optJSONObject(it)?.optString("text") }
+                            .joinToString("")
+                    }.orEmpty()
+                }.trim()
+                if (browseId.startsWith("UC") && browseId.length > 10 && title.isNotBlank()) {
+                    found.putIfAbsent(browseId, title)
+                }
+                val keys = value.keys()
+                while (keys.hasNext()) walk(value.opt(keys.next()))
+            }
+            is JSONArray -> for (i in 0 until value.length()) walk(value.opt(i))
+        }
+    }
+    walk(root)
+    return found.map { (id, name) -> name to id }
 }
 
 private fun readApiWithTimeout(url: URL, connectTimeout: Int, readTimeout: Int): String {
