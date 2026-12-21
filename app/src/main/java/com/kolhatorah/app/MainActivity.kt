@@ -32,6 +32,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.viewinterop.AndroidView
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -60,7 +63,7 @@ class MainActivity : ComponentActivity() {
 private data class Rabbi(val name: String, val channelId: String = "", val channelUrl: String = "", val countryCode: String = "")
 
 private enum class Tab(val label: String) {
-    HOME("ראשי"), ADD("הוסף רב"), FAVORITES("מועדפים"), SETTINGS("הגדרות")
+    HOME("ראשי"), ADD("ניהול רבנים"), FAVORITES("מועדפים"), SETTINGS("הגדרות"), PLAYER("נגן")
 }
 
 @Composable
@@ -74,6 +77,8 @@ private fun KolHaTorahApp() {
     var videoQuality by remember { mutableStateOf(prefs.getString("video_quality", "אוטומטית") ?: "אוטומטית") }
     var audioQuality by remember { mutableStateOf(prefs.getString("audio_quality", "אוטומטית") ?: "אוטומטית") }
     var playbackMode by remember { mutableStateOf(prefs.getString("playback_mode", "בחירה בכל סרטון") ?: "בחירה בכל סרטון") }
+    var volumePercent by remember { mutableIntStateOf(prefs.getInt("volume_percent", 100).coerceIn(0, 200)) }
+    var playerUrl by remember { mutableStateOf("") }
 
     MaterialTheme(
         colorScheme = darkColorScheme(
@@ -87,7 +92,7 @@ private fun KolHaTorahApp() {
                 containerColor = Ink,
                 bottomBar = {
                     NavigationBar(containerColor = Panel, contentColor = Cream) {
-                        Tab.entries.forEach { tab ->
+                        Tab.entries.filter { it != Tab.ADD && it != Tab.PLAYER }.forEach { tab ->
                             NavigationBarItem(
                                 selected = selectedTab == tab,
                                 onClick = { selectedTab = tab },
@@ -98,6 +103,7 @@ private fun KolHaTorahApp() {
                                             Tab.ADD -> Icons.Default.PersonAdd
                                             Tab.FAVORITES -> Icons.Default.Bookmark
                                             Tab.SETTINGS -> Icons.Default.Settings
+                                            Tab.PLAYER -> Icons.Default.PlayArrow
                                         }, contentDescription = tab.label
                                     )
                                 },
@@ -114,7 +120,7 @@ private fun KolHaTorahApp() {
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) {
                     when (selectedTab) {
-                        Tab.HOME -> HomeScreen(approved, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { openYouTube(context, it) })
+                        Tab.HOME -> HomeScreen(approved, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playerUrl = it; selectedTab = Tab.PLAYER })
                         Tab.ADD -> AddRabbiScreen(
                             apiKey = apiKey,
                             approved = approved,
@@ -125,14 +131,15 @@ private fun KolHaTorahApp() {
                         )
                         Tab.FAVORITES -> FavoritesScreen(
                             approved.filter { favorites.contains(it.name) },
-                            onOpenVideo = { openYouTube(context, it) }
+                            onOpenVideo = { playerUrl = it; selectedTab = Tab.PLAYER }
                         )
+                        Tab.PLAYER -> InAppPlayerScreen(playerUrl, onBack = { selectedTab = Tab.HOME })
                         Tab.SETTINGS -> SettingsScreen(
                             apiKey, { apiKey = it; prefs.edit().putString("youtube_api_key", it).apply() },
                             videoQuality, { videoQuality = it; prefs.edit().putString("video_quality", it).apply() },
                             audioQuality, { audioQuality = it; prefs.edit().putString("audio_quality", it).apply() },
                             playbackMode, { playbackMode = it; prefs.edit().putString("playback_mode", it).apply() },
-                            approved, onRemove = { rabbi ->
+                            approved, onAddRabbi = { selectedTab = Tab.ADD }, volumePercent = volumePercent, onVolumeChange = { volumePercent = it; prefs.edit().putInt("volume_percent", it).apply() }, onRemove = { rabbi ->
                                 approved = approved.filterNot { it.name == rabbi.name }
                                 favorites = favorites - rabbi.name
                                 saveRabbis(prefs, approved)
@@ -174,11 +181,7 @@ private fun HomeScreen(rabbis: List<Rabbi>, onAdd: () -> Unit, onOpenVideo: (Str
                     Text("לימוד שמתחבר ליום שלך", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Text("התוכן שלך מתחיל כאן", color = Cream, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     Text("רק רבנים שאישרת יופיעו במסך הראשי.", color = Muted, fontSize = 13.sp)
-                    Button(onClick = onAdd, colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)) {
-                        Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("הוספת רב")
-                    }
+
                 }
             }
         }
@@ -203,8 +206,8 @@ private fun HomeScreen(rabbis: List<Rabbi>, onAdd: () -> Unit, onOpenVideo: (Str
                     icon = Icons.Default.PersonSearch,
                     title = "עדיין לא הוספת רבנים",
                     body = "חפש רב לפי שמו, בדוק את הערוץ ואשר אותו. רק לאחר האישור הוא יופיע כאן.",
-                    button = "חיפוש רבנים",
-                    onClick = onAdd
+                    button = null,
+                    onClick = {}
                 )
             }
         } else {
@@ -233,6 +236,28 @@ private fun HomeScreen(rabbis: List<Rabbi>, onAdd: () -> Unit, onOpenVideo: (Str
     }
 }
 
+@Composable
+private fun InAppPlayerScreen(url: String, onBack: () -> Unit) {
+    Column(Modifier.fillMaxSize().background(Ink)) {
+        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, null, tint = Gold) }
+            Text("נגן קול התורה", color = Cream, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        if (url.isBlank()) {
+            Text("לא נבחר תוכן להפעלה.", color = Muted, modifier = Modifier.padding(20.dp))
+        } else {
+            AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
+                WebView(context).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    webViewClient = WebViewClient()
+                    loadUrl(url)
+                }
+            }, update = { webView -> if (webView.url != url) webView.loadUrl(url) })
+        }
+    }
+}
 @Composable
 private fun CategoryCard(title: String, subtitle: String, icon: androidx.compose.ui.graphics.vector.ImageVector, modifier: Modifier = Modifier) {
     Column(
@@ -384,7 +409,7 @@ private fun SettingsScreen(
     videoQuality: String, onVideoQuality: (String) -> Unit,
     audioQuality: String, onAudioQuality: (String) -> Unit,
     playbackMode: String, onPlaybackMode: (String) -> Unit,
-    rabbis: List<Rabbi>, onRemove: (Rabbi) -> Unit
+    rabbis: List<Rabbi>, onAddRabbi: () -> Unit, volumePercent: Int, onVolumeChange: (Int) -> Unit, onRemove: (Rabbi) -> Unit
 ) {
     var showKey by remember { mutableStateOf(false) }
     LazyColumn(
@@ -426,7 +451,24 @@ private fun SettingsScreen(
             }
         }
         item {
-            SettingsSection("הרבנים שלי", "${rabbis.size} ערוצים מאושרים") {
+            SettingsSection("עוצמת שמע", "בחירה בין 0% ל־200% בקפיצות של 25%") {
+                Text("$volumePercent%", color = Gold, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Slider(value = volumePercent.toFloat(), onValueChange = { onVolumeChange((it / 25f).toInt() * 25) }, valueRange = 0f..200f, steps = 7)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("0%", color = Muted, fontSize = 10.sp)
+                    Text("100% רגיל", color = Muted, fontSize = 10.sp)
+                    Text("200%", color = Muted, fontSize = 10.sp)
+                }
+                Text("הנגן המוטמע של YouTube מוגבל לעוצמה של עד 100%; מדרגות מעל 100% יישמרו כהעדפה אך לא יוכלו להגביר את הנגן הזה.", color = Muted, fontSize = 11.sp)
+            }
+        }
+        item {
+            SettingsSection("ניהול רבנים וערוצים", "${rabbis.size} ערוצים מאושרים") {
+                Button(onClick = onAddRabbi, colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink), modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.PersonAdd, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("חיפוש והוספת רב")
+                }
                 if (rabbis.isEmpty()) Text("עדיין אין רבנים ברשימה.", color = Muted)
                 rabbis.forEach { rabbi ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
