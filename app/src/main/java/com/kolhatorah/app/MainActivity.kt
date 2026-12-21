@@ -320,37 +320,22 @@ private fun AddRabbiScreen(
                 message = "מחפש ערוצים שעומדים בכללי הסינון..."
                 scope.launch {
                     val found = withContext(Dispatchers.IO) {
-                        when (searchProvider) {
-                            "monid" -> searchWithMonid(monidKey, query)
-                            "public" -> searchWithPublicYouTube(invidiousUrl, query)
-                            "invidious" -> searchWithInvidious(invidiousUrl, query)
-                            "cloudflare" -> searchWithCloudflare(cloudflareWorkerUrl, query)
-                            else -> searchIsraeliRabbiChannels(apiKey, query)
-                        }
+                        searchIsraeliRabbisAutomatically(query)
                     }
                     results = found.first
                     message = found.second
                     searching = false
                 }
             },
-            enabled = when (searchProvider) {
-                "monid" -> monidKey.isNotBlank()
-                "invidious", "public" -> invidiousUrl.isNotBlank()
-                "cloudflare" -> cloudflareWorkerUrl.isNotBlank()
-                else -> apiKey.isNotBlank()
-            } && query.trim().startsWith("הרב") && query.trim().length > 3 && !searching,
+            enabled = query.trim().startsWith("הרב") && query.trim().length > 3 && !searching,
             modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
         ) {
             if (searching) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
             else Text("חיפוש ערוצים מאושרים בלבד")
         }
-        if ((searchProvider == "youtube" && apiKey.isBlank()) ||
-            (searchProvider == "monid" && monidKey.isBlank()) ||
-            (searchProvider == "cloudflare" && cloudflareWorkerUrl.isBlank())) {
-            Surface(color = Panel, shape = RoundedCornerShape(16.dp)) {
-                Text("יש להשלים את פרטי השירות שנבחר בהגדרות לפני החיפוש.", color = Muted, modifier = Modifier.padding(16.dp))
-            }
+        Surface(color = Panel, shape = RoundedCornerShape(16.dp)) {
+            Text("החיפוש מתבצע אוטומטית דרך כמה שירותים ציבוריים. אין צורך במפתח, בחשבון או בהגדרה ידנית. רק ערוץ עם מדינת ישראל מפורשת יאושר.", color = Muted, modifier = Modifier.padding(14.dp), fontSize = 12.sp)
         }
         Text(message, color = Muted, fontSize = 12.sp)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -430,6 +415,109 @@ private fun searchWithMonid(apiKey: String, query: String): Pair<List<Rabbi>, St
     }
 }
 
+
+
+/**
+ * Automatic no-key search chain. Only uses public instances listed by the
+ * Invidious project; every candidate is subsequently checked against YouTube.
+ */
+private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, String> {
+    val cleanQuery = query.trim()
+    if (!cleanQuery.startsWith("הרב") || cleanQuery.length <= 3) {
+        return emptyList<Rabbi>() to "יש להקליד שם שמתחיל במילים ״הרב״."
+    }
+
+    val trustedInstances = listOf(
+        "https://inv.nadeko.net",
+        "https://invidious.nerdvpn.de",
+        "https://yt.chocolatemoo53.com",
+        "https://invidious.tiekoetter.com"
+    )
+    val candidateIds = linkedMapOf<String, String>()
+    val failures = mutableListOf<String>()
+
+    for (base in trustedInstances) {
+        if (candidateIds.size >= 12) break
+        try {
+            val url = URL(base + "/api/v1/search?q=" +
+                java.net.URLEncoder.encode(cleanQuery, "UTF-8") +
+                "&type=channel&region=IL")
+            val array = JSONArray(readApiWithTimeout(url, 5000, 6500))
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                if (item.optString("type") != "channel") continue
+                val name = item.optString("author").trim()
+                val id = item.optString("authorId").trim()
+                if (name.startsWith("הרב") && id.startsWith("UC") && id.length > 10) {
+                    candidateIds.putIfAbsent(id, name)
+                }
+            }
+        } catch (error: Exception) {
+            failures.add(base.substringAfter("://") + ": " + (error.message ?: "לא זמין"))
+        }
+    }
+
+    if (candidateIds.isEmpty()) {
+        return emptyList<Rabbi>() to if (failures.size == trustedInstances.size) {
+            "שירותי החיפוש הציבוריים אינם זמינים כרגע. אפשר לנסות שוב מאוחר יותר."
+        } else {
+            "לא נמצאו ערוצים מתאימים. ערוצים ללא מדינת ישראל מפורשת אינם מוצגים."
+        }
+    }
+
+    val verified = mutableListOf<Rabbi>()
+    var checked = 0
+    for ((channelId, _) in candidateIds) {
+        if (checked >= 12) break
+        checked++
+        val accepted = runCatching {
+            val page = readYouTubeAboutPage(channelId)
+            val officialTitle = extractYouTubeMetaContent(page, "og:title")
+                ?.replace(" - YouTube", "")
+                ?.trim()
+                ?: return@runCatching null
+            if (!officialTitle.startsWith("הרב")) return@runCatching null
+
+            val initialData = extractYtInitialData(page) ?: return@runCatching null
+            val countryValues = collectYouTubeCountryValues(initialData)
+            val hasIsraeliCountry = countryValues.any { value ->
+                when (value.trim().uppercase()) {
+                    "IL", "ISRAEL", "ישראל" -> true
+                    else -> false
+                }
+            }
+            if (!hasIsraeliCountry) return@runCatching null
+
+            Rabbi(officialTitle, channelId, "https://www.youtube.com/channel/$channelId", "IL")
+        }.getOrNull()
+        if (accepted != null) verified.add(accepted)
+    }
+
+    val results = verified.distinctBy { it.channelId }
+    return results to if (results.isEmpty()) {
+        "נבדקו " + checked + " ערוצים, אך אף אחד מהם לא הציג מדינת ישראל מפורשת בדף הרשמי של YouTube. לא אושרו תוצאות."
+    } else {
+        "נמצאו " + results.size + " ערוצים מאומתים מתוך " + checked +
+            " שנבדקו. אפשר לאשר את הרבנים מהרשימה."
+    }
+}
+
+private fun readApiWithTimeout(url: URL, connectTimeout: Int, readTimeout: Int): String {
+    val connection = (url.openConnection() as HttpURLConnection)
+    connection.connectTimeout = connectTimeout
+    connection.readTimeout = readTimeout
+    connection.requestMethod = "GET"
+    connection.setRequestProperty("User-Agent", "KolHaTorah-Android/2.0")
+    return try {
+        val code = connection.responseCode
+        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+        val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        if (code !in 200..299) throw IllegalStateException("HTTP " + code)
+        body
+    } finally {
+        connection.disconnect()
+    }
+}
 
 private fun searchWithPublicYouTube(baseUrl: String, query: String): Pair<List<Rabbi>, String> {
     if (baseUrl.isBlank()) return emptyList<Rabbi>() to "חסרה כתובת שירות האיתור הציבורי."
