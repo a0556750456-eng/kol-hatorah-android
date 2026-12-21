@@ -463,6 +463,12 @@ private fun searchWithCloudflare(workerUrl: String, query: String): Pair<List<Ra
         val separator = if (workerUrl.contains("?")) "&" else "?"
         val url = URL(workerUrl.trim() + separator + "q=" + java.net.URLEncoder.encode(query.trim(), "UTF-8"))
         val json = JSONObject(readApi(url))
+        if (!json.optBoolean("ok", true)) {
+            val serverError = json.optString("message").takeIf { it.isNotBlank() }
+                ?: json.optString("error").takeIf { it.isNotBlank() }
+                ?: "השרת החזיר שגיאה ללא פירוט"
+            throw IllegalStateException(serverError)
+        }
         val arr = json.optJSONArray("items") ?: json.optJSONArray("results") ?: JSONArray()
         val matches = (0 until arr.length()).mapNotNull { i ->
             val item = arr.optJSONObject(i) ?: return@mapNotNull null
