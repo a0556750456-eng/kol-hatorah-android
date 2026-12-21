@@ -74,7 +74,7 @@ private fun KolHaravApp() {
     var approved by remember { mutableStateOf(loadRabbis(prefs)) }
     var favorites by remember { mutableStateOf(prefs.getStringSet("favorites", emptySet())?.toSet() ?: emptySet()) }
     var apiKey by remember { mutableStateOf(prefs.getString("youtube_api_key", "") ?: "") }
-    var searchProvider by remember { mutableStateOf(prefs.getString("search_provider", "cloudflare") ?: "cloudflare") }
+    var searchProvider by remember { mutableStateOf(prefs.getString("search_provider", "youtube") ?: "youtube") }
     var monidKey by remember { mutableStateOf(prefs.getString("monid_api_key", "") ?: "") }
     var invidiousUrl by remember { mutableStateOf(prefs.getString("invidious_url", "https://inv.nadeko.net") ?: "https://inv.nadeko.net") }
     var cloudflareWorkerUrl by remember { mutableStateOf(prefs.getString("cloudflare_worker_url", "") ?: "") }
@@ -663,7 +663,7 @@ private fun SettingsScreen(
                         Text(workerStatus, color = if (workerStatus.contains("פעיל") && workerStatus.contains("מפתח")) Gold else Muted, fontSize = 11.sp)
                     }
                     else -> {
-                        Text("השירות הרשמי דורש מפתח YouTube Data API v3.", color = Muted, fontSize = 11.sp)
+                        Text("מצב בדיקה ישיר: מזינים כאן את מפתח YouTube Data API v3 והשירות פועל מתוך האפליקציה. המפתח נשמר במכשיר בלבד באופן זמני; בהמשך נעביר אותו לשרת מאובטח.", color = Muted, fontSize = 11.sp)
                         OutlinedTextField(
                             value = apiKey, onValueChange = onApiKey, modifier = Modifier.fillMaxWidth(),
                             placeholder = { Text("מפתח YouTube Data API v3") },
