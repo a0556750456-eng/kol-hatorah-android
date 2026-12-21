@@ -571,6 +571,9 @@ private fun SettingsScreen(
     rabbis: List<Rabbi>, onAddRabbi: () -> Unit, volumePercent: Int, onVolumeChange: (Int) -> Unit, onRemove: (Rabbi) -> Unit
 ) {
     var showKey by remember { mutableStateOf(false) }
+    var workerStatus by remember { mutableStateOf("עדיין לא נבדק") }
+    var workerChecking by remember { mutableStateOf(false) }
+    val workerScope = rememberCoroutineScope()
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(20.dp),
@@ -627,7 +630,37 @@ private fun SettingsScreen(
                             placeholder = { Text("כתובת ה־Worker שלך") },
                             singleLine = true
                         )
-                        Text("נדרש לפרוס Worker תואם. הבקשה תישלח לכתובת שהזנת עם פרמטר q.", color = Muted, fontSize = 11.sp)
+                        Text("נדרש לפרוס את השרת ולהזין את כתובתו. מפתח YouTube נשמר כ־Secret ב־Cloudflare ולא באפליקציה.", color = Muted, fontSize = 11.sp)
+                        Button(
+                            onClick = {
+                                workerChecking = true
+                                workerStatus = "בודק חיבור לשרת..."
+                                workerScope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val base = cloudflareWorkerUrl.trim().trimEnd('/')
+                                            require(base.startsWith("https://")) { "יש להזין כתובת HTTPS מלאה של Worker." }
+                                            val health = JSONObject(readApi(URL("$base/health")))
+                                            if (!health.optBoolean("ok")) throw IllegalStateException(health.optString("error", "השרת לא תקין"))
+                                            health.optBoolean("apiKeyConfigured")
+                                        }
+                                    }
+                                    workerStatus = result.fold(
+                                        onSuccess = { configured ->
+                                            if (configured) "השרת פעיל ומפתח YouTube מוגדר." else "השרת פעיל, אבל חסר בו Secret בשם YOUTUBE_API_KEY."
+                                        },
+                                        onFailure = { "בדיקת השרת נכשלה: ${it.message ?: "שגיאה לא ידועה"}" }
+                                    )
+                                    workerChecking = false
+                                }
+                            },
+                            enabled = cloudflareWorkerUrl.startsWith("https://") && !workerChecking,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
+                        ) {
+                            Text(if (workerChecking) "בודק..." else "בדיקת חיבור לשרת")
+                        }
+                        Text(workerStatus, color = if (workerStatus.contains("פעיל") && workerStatus.contains("מפתח")) Gold else Muted, fontSize = 11.sp)
                     }
                     else -> {
                         Text("השירות הרשמי דורש מפתח YouTube Data API v3.", color = Muted, fontSize = 11.sp)
