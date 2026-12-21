@@ -538,7 +538,7 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
     return results to if (results.isEmpty()) {
         "נמצאו $checked ערוצים בחיפוש, אבל YouTube לא הציג עבורם מדינת ישראל באופן מפורש. לכן לא אושרו תוצאות."
     } else {
-        "נמצאו \${results.size} ערוצים מאומתים מתוך \${checked} שנבדקו. אפשר לאשר את הרבנים מהרשימה."
+        "נמצאו ${results.size} ערוצים מאומתים מתוך ${checked} שנבדקו. אפשר לאשר את הרבנים מהרשימה."
     }
 }
 
