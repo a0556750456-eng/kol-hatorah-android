@@ -300,6 +300,7 @@ private fun AddRabbiScreen(
     var searching by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("רק ערוצים ששמם מתחיל בדיוק ב״הרב״ ושמדינת הערוץ שלהם מוגדרת ישראל (IL) יוצגו.") }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -338,6 +339,15 @@ private fun AddRabbiScreen(
             Text("החיפוש מתבצע אוטומטית דרך כמה שירותים ציבוריים. אין צורך במפתח, בחשבון או בהגדרה ידנית. רק ערוץ עם מדינת ישראל מפורשת יאושר.", color = Muted, modifier = Modifier.padding(14.dp), fontSize = 12.sp)
         }
         Text(message, color = Muted, fontSize = 12.sp)
+        OutlinedButton(
+            onClick = { openYouTubeSearch(context, query) },
+            enabled = query.trim().length >= 2,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.PlayCircle, null)
+            Spacer(Modifier.width(8.dp))
+            Text("חיפוש ישיר ב-YouTube")
+        }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             items(results, key = { it.channelId }) { rabbi ->
                 Row(
@@ -1093,7 +1103,7 @@ private fun SettingsScreen(
             }
         }
         item {
-            Text("קול הרב · גרסה 1.0.0", color = Muted, fontSize = 11.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+            Text("קול הרב · גרסה ${BuildConfig.VERSION_NAME}", color = Muted, fontSize = 11.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
         }
     }
 }
@@ -1154,6 +1164,15 @@ private fun EmptyState(
 private fun openYouTube(context: Context, url: String) {
     runCatching {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }
+}
+
+private fun openYouTubeSearch(context: Context, query: String) {
+    val cleanQuery = query.trim().let { if (it.startsWith("הרב")) it else "הרב $it" }
+    val searchUrl = "https://www.youtube.com/results?search_query=" +
+        java.net.URLEncoder.encode(cleanQuery, "UTF-8")
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(searchUrl)))
     }
 }
 
