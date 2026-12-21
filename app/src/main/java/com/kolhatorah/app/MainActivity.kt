@@ -74,6 +74,10 @@ private fun KolHaravApp() {
     var approved by remember { mutableStateOf(loadRabbis(prefs)) }
     var favorites by remember { mutableStateOf(prefs.getStringSet("favorites", emptySet())?.toSet() ?: emptySet()) }
     var apiKey by remember { mutableStateOf(prefs.getString("youtube_api_key", "") ?: "") }
+    var searchProvider by remember { mutableStateOf(prefs.getString("search_provider", "youtube") ?: "youtube") }
+    var monidKey by remember { mutableStateOf(prefs.getString("monid_api_key", "") ?: "") }
+    var invidiousUrl by remember { mutableStateOf(prefs.getString("invidious_url", "https://inv.nadeko.net") ?: "https://inv.nadeko.net") }
+    var cloudflareWorkerUrl by remember { mutableStateOf(prefs.getString("cloudflare_worker_url", "") ?: "") }
     var videoQuality by remember { mutableStateOf(prefs.getString("video_quality", "אוטומטית") ?: "אוטומטית") }
     var audioQuality by remember { mutableStateOf(prefs.getString("audio_quality", "אוטומטית") ?: "אוטומטית") }
     var playbackMode by remember { mutableStateOf(prefs.getString("playback_mode", "בחירה בכל סרטון") ?: "בחירה בכל סרטון") }
@@ -124,6 +128,10 @@ private fun KolHaravApp() {
                         Tab.ADD -> AddRabbiScreen(
                             onBack = { selectedTab = Tab.SETTINGS },
                             apiKey = apiKey,
+                            searchProvider = searchProvider,
+                            monidKey = monidKey,
+                            invidiousUrl = invidiousUrl,
+                            cloudflareWorkerUrl = cloudflareWorkerUrl,
                             approved = approved,
                             onApprove = { rabbi ->
                                 approved = (approved + rabbi).distinctBy { it.name }
@@ -137,6 +145,10 @@ private fun KolHaravApp() {
                         Tab.PLAYER -> InAppPlayerScreen(playerUrl, onBack = { selectedTab = Tab.HOME })
                         Tab.SETTINGS -> SettingsScreen(
                             apiKey, { apiKey = it; prefs.edit().putString("youtube_api_key", it).apply() },
+                            searchProvider, { searchProvider = it; prefs.edit().putString("search_provider", it).apply() },
+                            monidKey, { monidKey = it; prefs.edit().putString("monid_api_key", it).apply() },
+                            invidiousUrl, { invidiousUrl = it; prefs.edit().putString("invidious_url", it).apply() },
+                            cloudflareWorkerUrl, { cloudflareWorkerUrl = it; prefs.edit().putString("cloudflare_worker_url", it).apply() },
                             videoQuality, { videoQuality = it; prefs.edit().putString("video_quality", it).apply() },
                             audioQuality, { audioQuality = it; prefs.edit().putString("audio_quality", it).apply() },
                             playbackMode, { playbackMode = it; prefs.edit().putString("playback_mode", it).apply() },
@@ -273,7 +285,16 @@ private fun CategoryCard(title: String, subtitle: String, icon: androidx.compose
 }
 
 @Composable
-private fun AddRabbiScreen(onBack: () -> Unit, apiKey: String, approved: List<Rabbi>, onApprove: (Rabbi) -> Unit) {
+private fun AddRabbiScreen(
+    onBack: () -> Unit,
+    apiKey: String,
+    searchProvider: String,
+    monidKey: String,
+    invidiousUrl: String,
+    cloudflareWorkerUrl: String,
+    approved: List<Rabbi>,
+    onApprove: (Rabbi) -> Unit
+) {
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Rabbi>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
@@ -298,22 +319,36 @@ private fun AddRabbiScreen(onBack: () -> Unit, apiKey: String, approved: List<Ra
                 results = emptyList()
                 message = "מחפש ערוצים שעומדים בכללי הסינון..."
                 scope.launch {
-                    val found = withContext(Dispatchers.IO) { searchIsraeliRabbiChannels(apiKey, query) }
+                    val found = withContext(Dispatchers.IO) {
+                        when (searchProvider) {
+                            "monid" -> searchWithMonid(monidKey, query)
+                            "invidious" -> searchWithInvidious(invidiousUrl, query)
+                            "cloudflare" -> searchWithCloudflare(cloudflareWorkerUrl, query)
+                            else -> searchIsraeliRabbiChannels(apiKey, query)
+                        }
+                    }
                     results = found.first
                     message = found.second
                     searching = false
                 }
             },
-            enabled = apiKey.isNotBlank() && query.trim().startsWith("הרב") && query.trim().length > 3 && !searching,
+            enabled = when (searchProvider) {
+                "monid" -> monidKey.isNotBlank()
+                "invidious" -> invidiousUrl.isNotBlank()
+                "cloudflare" -> cloudflareWorkerUrl.isNotBlank()
+                else -> apiKey.isNotBlank()
+            } && query.trim().startsWith("הרב") && query.trim().length > 3 && !searching,
             modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
         ) {
             if (searching) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
             else Text("חיפוש ערוצים מאושרים בלבד")
         }
-        if (apiKey.isBlank()) {
+        if ((searchProvider == "youtube" && apiKey.isBlank()) ||
+            (searchProvider == "monid" && monidKey.isBlank()) ||
+            (searchProvider == "cloudflare" && cloudflareWorkerUrl.isBlank())) {
             Surface(color = Panel, shape = RoundedCornerShape(16.dp)) {
-                Text("כדי לחפש ביוטיוב, יש להגדיר מפתח YouTube Data API v3 בהגדרות.", color = Muted, modifier = Modifier.padding(16.dp))
+                Text("יש להשלים את פרטי השירות שנבחר בהגדרות לפני החיפוש.", color = Muted, modifier = Modifier.padding(16.dp))
             }
         }
         Text(message, color = Muted, fontSize = 12.sp)
@@ -335,6 +370,116 @@ private fun AddRabbiScreen(onBack: () -> Unit, apiKey: String, approved: List<Ra
                 }
             }
         }
+    }
+}
+
+
+private fun searchWithMonid(apiKey: String, query: String): Pair<List<Rabbi>, String> {
+    if (apiKey.isBlank()) return emptyList<Rabbi>() to "חסר מפתח Monid."
+    if (!query.trim().startsWith("הרב") || query.trim().length <= 3) return emptyList<Rabbi>() to "החיפוש חסום: יש להתחיל ב״הרב״."
+    return try {
+        val url = URL("https://api.monid.ai/v1/run")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15000
+            readTimeout = 20000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $apiKey")
+            setRequestProperty("Content-Type", "application/json")
+        }
+        val body = JSONObject()
+            .put("provider", "sft")
+            .put("endpoint", "/free/youtube/search")
+            .put("input", JSONObject().put("query", query.trim()).put("limit", 25))
+        val response = try {
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+            val raw = stream.bufferedReader().use { it.readText() }
+            if (conn.responseCode !in 200..299) throw IllegalStateException("Monid HTTP ${conn.responseCode}")
+            JSONObject(raw)
+        } finally { conn.disconnect() }
+        val output = response.opt("output")
+        val arr = when (output) {
+            is JSONArray -> output
+            is JSONObject -> output.optJSONArray("items") ?: output.optJSONArray("results") ?: JSONArray()
+            else -> JSONArray()
+        }
+        val matches = (0 until arr.length()).mapNotNull { i ->
+            val item = arr.optJSONObject(i) ?: return@mapNotNull null
+            val channel = item.optJSONObject("channel") ?: item.optJSONObject("authorInfo") ?: JSONObject()
+            val name = (channel.optString("name").takeIf { it.isNotBlank() }
+                ?: item.optString("channelName").takeIf { it.isNotBlank() }
+                ?: item.optString("author").takeIf { it.isNotBlank() }
+                ?: item.optString("channelTitle")).trim()
+            val country = (channel.optString("countryCode").takeIf { it.isNotBlank() }
+                ?: channel.optString("country").takeIf { it.isNotBlank() }
+                ?: item.optString("countryCode").takeIf { it.isNotBlank() }
+                ?: item.optString("country")).uppercase()
+            val id = channel.optString("id").takeIf { it.isNotBlank() }
+                ?: item.optString("channelId").takeIf { it.isNotBlank() }
+                ?: item.optString("authorId")
+            if (name.startsWith("הרב") && country == "IL" && !id.isNullOrBlank()) {
+                Rabbi(name, id, "https://www.youtube.com/channel/$id", "IL")
+            } else null
+        }.distinctBy { it.channelId }
+        matches to if (matches.isEmpty()) "Monid לא החזיר נתוני מדינה IL מפורשים לערוצים. לפי כללי הסינון, לא אושרו תוצאות."
+        else "נמצאו ${matches.size} ערוצים שעברו את שני תנאי הסינון."
+    } catch (e: Exception) {
+        emptyList<Rabbi>() to "חיפוש Monid נכשל: ${e.message ?: "שגיאה לא ידועה"}"
+    }
+}
+
+private fun searchWithInvidious(baseUrl: String, query: String): Pair<List<Rabbi>, String> {
+    if (baseUrl.isBlank()) return emptyList<Rabbi>() to "חסרה כתובת שרת Invidious."
+    if (!query.trim().startsWith("הרב") || query.trim().length <= 3) return emptyList<Rabbi>() to "החיפוש חסום: יש להתחיל ב״הרב״."
+    return try {
+        val base = baseUrl.trim().trimEnd('/')
+        val search = URL("$base/api/v1/search?q=${java.net.URLEncoder.encode(query.trim(), "UTF-8")}&type=channel&region=IL")
+        val arr = JSONArray(readApi(search))
+        val candidates = (0 until arr.length()).mapNotNull { i ->
+            val item = arr.optJSONObject(i) ?: return@mapNotNull null
+            if (item.optString("type") != "channel") return@mapNotNull null
+            val name = item.optString("author").trim()
+            val id = item.optString("authorId")
+            if (name.startsWith("הרב") && id.isNotBlank()) Pair(name, id) else null
+        }
+        val verified = candidates.mapNotNull { (name, id) ->
+            val details = JSONObject(readApi(URL("$base/api/v1/channels/$id")))
+            val country = (details.optString("countryCode").takeIf { it.isNotBlank() }
+                ?: details.optString("country")).uppercase()
+            if (country == "IL") Rabbi(name, id, "https://www.youtube.com/channel/$id", "IL") else null
+        }.distinctBy { it.channelId }
+        verified to if (verified.isEmpty()) "Invidious לא סיפק מדינת ערוץ IL מאומתת. לא אושרו תוצאות."
+        else "נמצאו ${verified.size} ערוצים שעברו את שני תנאי הסינון."
+    } catch (e: Exception) {
+        emptyList<Rabbi>() to "חיפוש Invidious נכשל: ${e.message ?: "בדוק כתובת שרת וזמינות"}"
+    }
+}
+
+private fun searchWithCloudflare(workerUrl: String, query: String): Pair<List<Rabbi>, String> {
+    if (workerUrl.isBlank()) return emptyList<Rabbi>() to "חסרה כתובת Cloudflare Worker."
+    if (!query.trim().startsWith("הרב") || query.trim().length <= 3) return emptyList<Rabbi>() to "החיפוש חסום: יש להתחיל ב״הרב״."
+    return try {
+        val separator = if (workerUrl.contains("?")) "&" else "?"
+        val url = URL(workerUrl.trim() + separator + "q=" + java.net.URLEncoder.encode(query.trim(), "UTF-8"))
+        val json = JSONObject(readApi(url))
+        val arr = json.optJSONArray("items") ?: json.optJSONArray("results") ?: JSONArray()
+        val matches = (0 until arr.length()).mapNotNull { i ->
+            val item = arr.optJSONObject(i) ?: return@mapNotNull null
+            val name = (item.optString("channelName").takeIf { it.isNotBlank() }
+                ?: item.optString("author").takeIf { it.isNotBlank() }
+                ?: item.optString("title")).trim()
+            val country = (item.optString("countryCode").takeIf { it.isNotBlank() }
+                ?: item.optString("country")).uppercase()
+            val id = item.optString("channelId").takeIf { it.isNotBlank() } ?: item.optString("authorId")
+            if (name.startsWith("הרב") && country == "IL" && id.isNotBlank()) {
+                Rabbi(name, id, "https://www.youtube.com/channel/$id", "IL")
+            } else null
+        }.distinctBy { it.channelId }
+        matches to if (matches.isEmpty()) "ה־Worker לא החזיר תוצאות עם שם מתאים וקוד מדינה IL מפורש. לא אושרו ערוצים."
+        else "נמצאו ${matches.size} ערוצים שעברו את שני תנאי הסינון."
+    } catch (e: Exception) {
+        emptyList<Rabbi>() to "חיפוש Cloudflare נכשל: ${e.message ?: "בדוק את כתובת ה־Worker"}"
     }
 }
 
@@ -410,6 +555,10 @@ private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (String) -> Unit) 
 @Composable
 private fun SettingsScreen(
     apiKey: String, onApiKey: (String) -> Unit,
+    searchProvider: String, onSearchProvider: (String) -> Unit,
+    monidKey: String, onMonidKey: (String) -> Unit,
+    invidiousUrl: String, onInvidiousUrl: (String) -> Unit,
+    cloudflareWorkerUrl: String, onCloudflareWorkerUrl: (String) -> Unit,
     videoQuality: String, onVideoQuality: (String) -> Unit,
     audioQuality: String, onAudioQuality: (String) -> Unit,
     playbackMode: String, onPlaybackMode: (String) -> Unit,
@@ -426,10 +575,10 @@ private fun SettingsScreen(
             Text("התאמה אישית של קול הרב", color = Muted, fontSize = 13.sp)
         }
         item {
-            SettingsSection("חיבור YouTube", "מפתח YouTube Data API v3") {
+            SettingsSection("חיבור YouTube רשמי", "מפתח YouTube Data API v3 · נשמר מקומית במכשיר") {
                 OutlinedTextField(
                     value = apiKey, onValueChange = onApiKey, modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("הדבק כאן את מפתח ה-API") },
+                    placeholder = { Text("מפתח YouTube Data API v3") },
                     singleLine = true,
                     visualTransformation = if (showKey) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
@@ -440,6 +589,69 @@ private fun SettingsScreen(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
                 )
                 Text("המפתח נשמר מקומית במכשיר. אין להעלות מפתח אמיתי למאגר GitHub.", color = Muted, fontSize = 11.sp)
+            }
+        }
+        item {
+            SettingsSection("שירות חיפוש רבנים", "אפשר לבחור שירות אחד בכל פעם. תנאי הסינון נשארים קבועים.") {
+                ChoiceRow(
+                    listOf("YouTube רשמי", "Monid", "Invidious", "Cloudflare"),
+                    when (searchProvider) {
+                        "monid" -> "Monid"
+                        "invidious" -> "Invidious"
+                        "cloudflare" -> "Cloudflare"
+                        else -> "YouTube רשמי"
+                    },
+                    { selected ->
+                        onSearchProvider(when (selected) {
+                            "Monid" -> "monid"
+                            "Invidious" -> "invidious"
+                            "Cloudflare" -> "cloudflare"
+                            else -> "youtube"
+                        })
+                    }
+                )
+                when (searchProvider) {
+                    "monid" -> {
+                        OutlinedTextField(
+                            value = monidKey, onValueChange = onMonidKey,
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("מפתח Monid") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                        )
+                        Text("מסלול חינמי: עד 50 קריאות בשעה ו־200 ביום. נדרש מפתח Monid.", color = Muted, fontSize = 11.sp)
+                    }
+                    "invidious" -> {
+                        OutlinedTextField(
+                            value = invidiousUrl, onValueChange = onInvidiousUrl,
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("כתובת שרת Invidious") },
+                            singleLine = true
+                        )
+                        Text("שרתים ציבוריים עשויים להיות לא זמינים. תוצאות ללא מדינה מאומתת לא יאושרו.", color = Muted, fontSize = 11.sp)
+                    }
+                    "cloudflare" -> {
+                        OutlinedTextField(
+                            value = cloudflareWorkerUrl, onValueChange = onCloudflareWorkerUrl,
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("כתובת ה־Worker שלך") },
+                            singleLine = true
+                        )
+                        Text("נדרש לפרוס Worker תואם. הבקשה תישלח לכתובת שהזנת עם פרמטר q.", color = Muted, fontSize = 11.sp)
+                    }
+                    else -> {
+                        Text("השירות הרשמי דורש מפתח YouTube Data API v3.", color = Muted, fontSize = 11.sp)
+                        OutlinedTextField(
+                            value = apiKey, onValueChange = onApiKey, modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("מפתח YouTube Data API v3") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                        )
+                    }
+                }
+                Text("אישור רבנים מחייב תמיד שם שמתחיל ב״הרב״ וגם קוד מדינה IL מפורש. שירות שלא מספק את שני הנתונים לא יוכל להוסיף ערוץ.", color = Gold, fontSize = 11.sp)
             }
         }
         item {
