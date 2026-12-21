@@ -495,14 +495,28 @@ private fun SettingsScreen(
                     scope.launch {
                         val result = withContext(Dispatchers.IO) {
                             runCatching {
-                                val json = JSONObject(readApi(URL("https://api.github.com/repos/a0556750456-eng/kol-hatorah-android/releases/latest")))
-                                Pair(json.optString("tag_name"), json.optString("html_url"))
+                                val json = JSONArray(readApi(URL("https://api.github.com/repos/a0556750456-eng/kol-hatorah-android/releases")))
+                                val release = (0 until json.length())
+                                    .mapNotNull { json.optJSONObject(it) }
+                                    .firstOrNull { !it.optBoolean("draft") && !it.optBoolean("prerelease") }
+                                if (release == null) null
+                                else Pair(release.optString("tag_name"), release.optString("html_url"))
                             }
                         }
                         result.onSuccess { release ->
-                            if (release.second.isNotBlank()) releaseUrl = release.second
-                            updateStatus = if (release.first.isBlank()) "לא נמצאה גרסה שפורסמה במאגר." else "הגרסה האחרונה במאגר: ${release.first} · הגרסה המותקנת: ${BuildConfig.VERSION_NAME}"
-                        }.onFailure { updateStatus = "לא ניתן לבדוק כרגע. בדוק חיבור לאינטרנט ונסה שוב." }
+                            if (release == null) {
+                                updateStatus = "אין עדיין גרסה שפורסמה ב-GitHub. החיבור למאגר תקין."
+                            } else {
+                                if (release.second.isNotBlank()) releaseUrl = release.second
+                                updateStatus = "הגרסה האחרונה במאגר: ${release.first} · הגרסה המותקנת: ${BuildConfig.VERSION_NAME}"
+                            }
+                        }.onFailure { error ->
+                            updateStatus = when (error) {
+                                is java.net.UnknownHostException, is java.net.ConnectException, is java.net.SocketTimeoutException ->
+                                    "אין חיבור לרשת כרגע. בדוק Wi‑Fi או נתונים סלולריים ונסה שוב."
+                                else -> "בדיקת העדכונים נכשלה מול GitHub. נסה שוב מאוחר יותר."
+                            }
+                        }
                         checking = false
                     }
                 }
