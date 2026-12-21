@@ -1,0 +1,454 @@
+package com.kolhatorah.app
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import org.json.JSONArray
+import org.json.JSONObject
+
+private val Ink = Color(0xFF0B1018)
+private val Panel = Color(0xFF151E2B)
+private val Panel2 = Color(0xFF1C2938)
+private val Gold = Color(0xFFD6B56D)
+private val Muted = Color(0xFF9EADBD)
+private val Cream = Color(0xFFF7F1E5)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = android.graphics.Color.rgb(11,16,24)
+        window.navigationBarColor = android.graphics.Color.rgb(11,16,24)
+        setContent { KolHaTorahApp() }
+    }
+}
+
+private data class Rabbi(val name: String, val channelId: String = "", val channelUrl: String = "")
+
+private enum class Tab(val label: String) {
+    HOME("ראשי"), ADD("הוסף רב"), FAVORITES("מועדפים"), SETTINGS("הגדרות")
+}
+
+@Composable
+private fun KolHaTorahApp() {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("kol_hatorah", Context.MODE_PRIVATE) }
+    var selectedTab by remember { mutableStateOf(Tab.HOME) }
+    var approved by remember { mutableStateOf(loadRabbis(prefs)) }
+    var favorites by remember { mutableStateOf(prefs.getStringSet("favorites", emptySet())?.toSet() ?: emptySet()) }
+    var apiKey by remember { mutableStateOf(prefs.getString("youtube_api_key", "") ?: "") }
+    var videoQuality by remember { mutableStateOf(prefs.getString("video_quality", "אוטומטית") ?: "אוטומטית") }
+    var audioQuality by remember { mutableStateOf(prefs.getString("audio_quality", "אוטומטית") ?: "אוטומטית") }
+    var playbackMode by remember { mutableStateOf(prefs.getString("playback_mode", "בחירה בכל סרטון") ?: "בחירה בכל סרטון") }
+
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Gold, onPrimary = Ink, secondary = Gold,
+            background = Ink, surface = Panel, onSurface = Cream,
+            onBackground = Cream, surfaceVariant = Panel2
+        )
+    ) {
+        CompositionLocalProvider(LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Rtl) {
+            Scaffold(
+                containerColor = Ink,
+                bottomBar = {
+                    NavigationBar(containerColor = Panel, contentColor = Cream) {
+                        Tab.entries.forEach { tab ->
+                            NavigationBarItem(
+                                selected = selectedTab == tab,
+                                onClick = { selectedTab = tab },
+                                icon = {
+                                    Icon(
+                                        when (tab) {
+                                            Tab.HOME -> Icons.Default.Home
+                                            Tab.ADD -> Icons.Default.PersonAdd
+                                            Tab.FAVORITES -> Icons.Default.Bookmark
+                                            Tab.SETTINGS -> Icons.Default.Settings
+                                        }, contentDescription = tab.label
+                                    )
+                                },
+                                label = { Text(tab.label, fontSize = 11.sp) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = Gold, selectedTextColor = Gold,
+                                    indicatorColor = Panel2, unselectedIconColor = Muted,
+                                    unselectedTextColor = Muted
+                                )
+                            )
+                        }
+                    }
+                }
+            ) { padding ->
+                Box(Modifier.fillMaxSize().padding(padding)) {
+                    when (selectedTab) {
+                        Tab.HOME -> HomeScreen(approved, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { openYouTube(context, it) })
+                        Tab.ADD -> AddRabbiScreen(
+                            apiKey = apiKey,
+                            approved = approved,
+                            onApprove = { rabbi ->
+                                approved = (approved + rabbi).distinctBy { it.name }
+                                saveRabbis(prefs, approved)
+                            }
+                        )
+                        Tab.FAVORITES -> FavoritesScreen(
+                            approved.filter { favorites.contains(it.name) },
+                            onOpenVideo = { openYouTube(context, it) }
+                        )
+                        Tab.SETTINGS -> SettingsScreen(
+                            apiKey, { apiKey = it; prefs.edit().putString("youtube_api_key", it).apply() },
+                            videoQuality, { videoQuality = it; prefs.edit().putString("video_quality", it).apply() },
+                            audioQuality, { audioQuality = it; prefs.edit().putString("audio_quality", it).apply() },
+                            playbackMode, { playbackMode = it; prefs.edit().putString("playback_mode", it).apply() },
+                            approved, onRemove = { rabbi ->
+                                approved = approved.filterNot { it.name == rabbi.name }
+                                favorites = favorites - rabbi.name
+                                saveRabbis(prefs, approved)
+                                prefs.edit().putStringSet("favorites", favorites).apply()
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeScreen(rabbis: List<Rabbi>, onAdd: () -> Unit, onOpenVideo: (String) -> Unit) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("קול התורה", color = Cream, fontSize = 29.sp, fontWeight = FontWeight.Bold)
+                    Text("השיעורים שבחרת. במקום אחד.", color = Muted, fontSize = 13.sp)
+                }
+                Box(Modifier.size(46.dp).clip(CircleShape).background(Panel2), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.AutoStories, null, tint = Gold, modifier = Modifier.size(25.dp))
+                }
+            }
+        }
+        item {
+            Box(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                    .background(Brush.linearGradient(listOf(Color(0xFF26374A), Color(0xFF171F2C))))
+                    .padding(20.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("לימוד שמתחבר ליום שלך", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("התוכן שלך מתחיל כאן", color = Cream, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("רק רבנים שאישרת יופיעו במסך הראשי.", color = Muted, fontSize = 13.sp)
+                    Button(onClick = onAdd, colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)) {
+                        Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("הוספת רב")
+                    }
+                }
+            }
+        }
+        item {
+            Text("הספרייה שלך", color = Cream, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CategoryCard("שיעורים קצרים", "עד 3 דקות", Icons.Default.Bolt, Modifier.weight(1f))
+                CategoryCard("שיעורים בינוניים", "3–20 דקות", Icons.Default.Schedule, Modifier.weight(1f))
+                CategoryCard("שיעורים מלאים", "מעל 20 דקות", Icons.Default.MenuBook, Modifier.weight(1f))
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("הרבנים שאישרת", color = Cream, fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text("${rabbis.size} רבנים", color = Muted, fontSize = 12.sp)
+            }
+        }
+        if (rabbis.isEmpty()) {
+            item {
+                EmptyState(
+                    icon = Icons.Default.PersonSearch,
+                    title = "עדיין לא הוספת רבנים",
+                    body = "חפש רב לפי שמו, בדוק את הערוץ ואשר אותו. רק לאחר האישור הוא יופיע כאן.",
+                    button = "חיפוש רבנים",
+                    onClick = onAdd
+                )
+            }
+        } else {
+            items(rabbis, key = { it.name }) { rabbi ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Panel).padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(Modifier.size(46.dp).clip(CircleShape).background(Panel2), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Person, null, tint = Gold)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(rabbi.name, color = Cream, fontWeight = FontWeight.SemiBold)
+                        Text("ערוץ מאושר", color = Muted, fontSize = 12.sp)
+                    }
+                    IconButton(onClick = { if (rabbi.channelUrl.isNotBlank()) onOpenVideo(rabbi.channelUrl) }) {
+                        Icon(Icons.Default.OpenInNew, null, tint = Gold)
+                    }
+                }
+            }
+        }
+        item {
+            Text("הסרטונים יתעדכנו לאחר חיבור YouTube API ואישור ערוצים.", color = Muted, fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@Composable
+private fun CategoryCard(title: String, subtitle: String, icon: androidx.compose.ui.graphics.vector.ImageVector, modifier: Modifier = Modifier) {
+    Column(
+        modifier.clip(RoundedCornerShape(16.dp)).background(Panel).padding(horizontal = 9.dp, vertical = 13.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Icon(icon, null, tint = Gold, modifier = Modifier.size(20.dp))
+        Text(title, color = Cream, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, maxLines = 2)
+        Text(subtitle, color = Muted, fontSize = 10.sp, textAlign = TextAlign.Center)
+    }
+}
+
+@Composable
+private fun AddRabbiScreen(apiKey: String, approved: List<Rabbi>, onApprove: (Rabbi) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    var manualName by remember { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("הוספת רבנים", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Text("חפש ערוץ לפי שם. רק ערוץ ששמו מתחיל ב״הרב״ ניתן לאישור.", color = Muted, fontSize = 13.sp)
+        OutlinedTextField(
+            value = query, onValueChange = { query = it }, modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("לדוגמה: הרב יגאל כהן") },
+            leadingIcon = { Icon(Icons.Default.Search, null) },
+            singleLine = true, shape = RoundedCornerShape(16.dp)
+        )
+        if (apiKey.isBlank()) {
+            Surface(color = Panel, shape = RoundedCornerShape(16.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.Key, null, tint = Gold)
+                    Text("צריך להגדיר מפתח YouTube", color = Cream, fontWeight = FontWeight.Bold)
+                    Text("כשתוסיף את המפתח בהגדרות, נוכל להפעיל חיפוש אמיתי ביוטיוב.", color = Muted, fontSize = 13.sp)
+                }
+            }
+        } else {
+            Text("חיפוש YouTube יופעל בשלב חיבור ה-API.", color = Muted, fontSize = 12.sp)
+        }
+        Text("הוספה ידנית זמנית לבדיקת הממשק", color = Gold, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        OutlinedTextField(
+            value = manualName, onValueChange = { manualName = it },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            placeholder = { Text("שם הערוץ, למשל הרב ...") },
+            shape = RoundedCornerShape(16.dp)
+        )
+        Button(
+            onClick = {
+                val name = manualName.trim()
+                if (name.startsWith("הרב") && name.length > 3 && approved.none { it.name == name }) {
+                    onApprove(Rabbi(name))
+                    manualName = ""
+                }
+            },
+            enabled = manualName.trim().startsWith("הרב") && manualName.trim().length > 3,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
+        ) { Text("אישור והוספה לרשימה") }
+        Text("הערה: הוספה ידנית היא זמנית בלבד. לאחר חיבור YouTube, האישור יתבצע מול תוצאות ערוצים אמיתיות.", color = Muted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (String) -> Unit) {
+    Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("מועדפים", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        if (rabbis.isEmpty()) {
+            EmptyState(Icons.Default.BookmarkBorder, "אין עדיין מועדפים", "אפשר יהיה לסמן רבנים כמועדפים לאחר הוספתם.", null, {})
+        } else {
+            rabbis.forEach { rabbi ->
+                ListItem(
+                    headlineContent = { Text(rabbi.name, color = Cream) },
+                    supportingContent = { Text("רב מועדף", color = Muted) },
+                    leadingContent = { Icon(Icons.Default.Person, null, tint = Gold) },
+                    colors = ListItemDefaults.colors(containerColor = Panel)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsScreen(
+    apiKey: String, onApiKey: (String) -> Unit,
+    videoQuality: String, onVideoQuality: (String) -> Unit,
+    audioQuality: String, onAudioQuality: (String) -> Unit,
+    playbackMode: String, onPlaybackMode: (String) -> Unit,
+    rabbis: List<Rabbi>, onRemove: (Rabbi) -> Unit
+) {
+    var showKey by remember { mutableStateOf(false) }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            Text("הגדרות", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            Text("התאמה אישית של קול התורה", color = Muted, fontSize = 13.sp)
+        }
+        item {
+            SettingsSection("חיבור YouTube", "מפתח YouTube Data API v3") {
+                OutlinedTextField(
+                    value = apiKey, onValueChange = onApiKey, modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("הדבק כאן את מפתח ה-API") },
+                    singleLine = true,
+                    visualTransformation = if (showKey) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showKey = !showKey }) {
+                            Icon(if (showKey) Icons.Default.VisibilityOff else Icons.Default.Visibility, null)
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                )
+                Text("המפתח נשמר מקומית במכשיר. אין להעלות מפתח אמיתי למאגר GitHub.", color = Muted, fontSize = 11.sp)
+            }
+        }
+        item {
+            SettingsSection("איכות הפעלה", "איכות וידאו") {
+                ChoiceRow(listOf("אוטומטית", "רגילה", "גבוהה"), videoQuality, onVideoQuality)
+                Divider(color = Panel2)
+                Text("איכות שמע", color = Cream, fontWeight = FontWeight.Medium)
+                ChoiceRow(listOf("אוטומטית", "רגילה", "גבוהה"), audioQuality, onAudioQuality)
+                Divider(color = Panel2)
+                Text("הפעלת הרצאות", color = Cream, fontWeight = FontWeight.Medium)
+                ChoiceRow(listOf("וידאו", "אודיו", "בחירה בכל סרטון"), playbackMode, onPlaybackMode)
+                Text("האפשרויות בפועל תלויות בנגן YouTube ובתמיכתו.", color = Muted, fontSize = 11.sp)
+            }
+        }
+        item {
+            SettingsSection("הרבנים שלי", "${rabbis.size} ערוצים מאושרים") {
+                if (rabbis.isEmpty()) Text("עדיין אין רבנים ברשימה.", color = Muted)
+                rabbis.forEach { rabbi ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(rabbi.name, color = Cream, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { onRemove(rabbi) }) { Text("הסר", color = Color(0xFFE58D83)) }
+                    }
+                }
+            }
+        }
+        item {
+            SettingsSection("עדכונים", "בדיקה יומית") {
+                Text("העדכון היומי מתוכנן לשעה 12:00 לפי שעון ישראל, לאחר חיבור שירות הנתונים.", color = Muted, fontSize = 12.sp)
+            }
+        }
+        item {
+            Text("קול התורה · גרסה 1.0.0", color = Muted, fontSize = 11.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+        }
+    }
+}
+
+@Composable
+private fun SettingsSection(title: String, subtitle: String, content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Panel).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(11.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, color = Cream, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text(subtitle, color = Gold, fontSize = 12.sp)
+        }
+        content()
+    }
+}
+
+@Composable
+private fun ChoiceRow(options: List<String>, selected: String, onSelected: (String) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        options.forEach { option ->
+            FilterChip(
+                selected = selected == option,
+                onClick = { onSelected(option) },
+                label = { Text(option, fontSize = 11.sp) },
+                modifier = Modifier.weight(1f),
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = Gold, selectedLabelColor = Ink,
+                    labelColor = Muted
+                )
+            )
+        }
+    }
+}
+
+@Composable
+private fun EmptyState(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String, body: String, button: String?, onClick: () -> Unit
+) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Panel).padding(22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        Icon(icon, null, tint = Gold, modifier = Modifier.size(34.dp))
+        Text(title, color = Cream, fontWeight = FontWeight.Bold, fontSize = 17.sp, textAlign = TextAlign.Center)
+        Text(body, color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center)
+        if (button != null) {
+            Button(onClick = onClick, colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)) {
+                Text(button)
+            }
+        }
+    }
+}
+
+private fun openYouTube(context: Context, url: String) {
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }
+}
+
+private fun loadRabbis(prefs: android.content.SharedPreferences): List<Rabbi> {
+    val json = prefs.getString("approved_rabbis", "[]") ?: "[]"
+    return runCatching {
+        val array = JSONArray(json)
+        (0 until array.length()).map { i ->
+            val item = array.getJSONObject(i)
+            Rabbi(item.optString("name"), item.optString("channelId"), item.optString("channelUrl"))
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun saveRabbis(prefs: android.content.SharedPreferences, rabbis: List<Rabbi>) {
+    val array = JSONArray()
+    rabbis.forEach { rabbi ->
+        array.put(JSONObject().put("name", rabbi.name).put("channelId", rabbi.channelId).put("channelUrl", rabbi.channelUrl))
+    }
+    prefs.edit().putString("approved_rabbis", array.toString()).apply()
+}
