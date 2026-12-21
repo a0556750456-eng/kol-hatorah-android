@@ -74,7 +74,7 @@ private fun KolHaravApp() {
     var approved by remember { mutableStateOf(loadRabbis(prefs)) }
     var favorites by remember { mutableStateOf(prefs.getStringSet("favorites", emptySet())?.toSet() ?: emptySet()) }
     var apiKey by remember { mutableStateOf(prefs.getString("youtube_api_key", "") ?: "") }
-    var searchProvider by remember { mutableStateOf(prefs.getString("search_provider", "youtube") ?: "youtube") }
+    var searchProvider by remember { mutableStateOf(prefs.getString("search_provider", "cloudflare") ?: "cloudflare") }
     var monidKey by remember { mutableStateOf(prefs.getString("monid_api_key", "") ?: "") }
     var invidiousUrl by remember { mutableStateOf(prefs.getString("invidious_url", "https://inv.nadeko.net") ?: "https://inv.nadeko.net") }
     var cloudflareWorkerUrl by remember { mutableStateOf(prefs.getString("cloudflare_worker_url", "") ?: "") }
