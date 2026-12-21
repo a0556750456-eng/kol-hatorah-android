@@ -74,7 +74,7 @@ private fun KolHaravApp() {
     var approved by remember { mutableStateOf(loadRabbis(prefs)) }
     var favorites by remember { mutableStateOf(prefs.getStringSet("favorites", emptySet())?.toSet() ?: emptySet()) }
     var apiKey by remember { mutableStateOf(prefs.getString("youtube_api_key", "") ?: "") }
-    var searchProvider by remember { mutableStateOf(prefs.getString("search_provider", "youtube") ?: "youtube") }
+    var searchProvider by remember { mutableStateOf(prefs.getString("search_provider", "public") ?: "public") }
     var monidKey by remember { mutableStateOf(prefs.getString("monid_api_key", "") ?: "") }
     var invidiousUrl by remember { mutableStateOf(prefs.getString("invidious_url", "https://inv.nadeko.net") ?: "https://inv.nadeko.net") }
     var cloudflareWorkerUrl by remember { mutableStateOf(prefs.getString("cloudflare_worker_url", "") ?: "") }
@@ -322,6 +322,7 @@ private fun AddRabbiScreen(
                     val found = withContext(Dispatchers.IO) {
                         when (searchProvider) {
                             "monid" -> searchWithMonid(monidKey, query)
+                            "public" -> searchWithPublicYouTube(invidiousUrl, query)
                             "invidious" -> searchWithInvidious(invidiousUrl, query)
                             "cloudflare" -> searchWithCloudflare(cloudflareWorkerUrl, query)
                             else -> searchIsraeliRabbiChannels(apiKey, query)
@@ -334,7 +335,7 @@ private fun AddRabbiScreen(
             },
             enabled = when (searchProvider) {
                 "monid" -> monidKey.isNotBlank()
-                "invidious" -> invidiousUrl.isNotBlank()
+                "invidious", "public" -> invidiousUrl.isNotBlank()
                 "cloudflare" -> cloudflareWorkerUrl.isNotBlank()
                 else -> apiKey.isNotBlank()
             } && query.trim().startsWith("הרב") && query.trim().length > 3 && !searching,
@@ -427,6 +428,166 @@ private fun searchWithMonid(apiKey: String, query: String): Pair<List<Rabbi>, St
     } catch (e: Exception) {
         emptyList<Rabbi>() to "חיפוש Monid נכשל: ${e.message ?: "שגיאה לא ידועה"}"
     }
+}
+
+
+private fun searchWithPublicYouTube(baseUrl: String, query: String): Pair<List<Rabbi>, String> {
+    if (baseUrl.isBlank()) return emptyList<Rabbi>() to "חסרה כתובת שירות האיתור הציבורי."
+    val cleanQuery = query.trim()
+    if (!cleanQuery.startsWith("הרב") || cleanQuery.length <= 3) {
+        return emptyList<Rabbi>() to "החיפוש חסום: יש להתחיל ב״הרב״."
+    }
+
+    return try {
+        val base = baseUrl.trim().trimEnd('/')
+        val searchUrl = URL(base + "/api/v1/search?q=" +
+            java.net.URLEncoder.encode(cleanQuery, "UTF-8") + "&type=channel&region=IL")
+        val searchArray = JSONArray(readApi(searchUrl))
+        val candidates = (0 until searchArray.length()).mapNotNull { index ->
+            val item = searchArray.optJSONObject(index) ?: return@mapNotNull null
+            if (item.optString("type") != "channel") return@mapNotNull null
+            val name = item.optString("author").trim()
+            val id = item.optString("authorId").trim()
+            if (name.startsWith("הרב") && id.startsWith("UC") && id.length > 10) name to id else null
+        }.distinctBy { it.second }.take(15)
+
+        val verified = candidates.mapNotNull { (_, channelId) ->
+            runCatching {
+                val page = readYouTubeAboutPage(channelId)
+                val officialTitle = extractYouTubeMetaContent(page, "og:title")
+                    ?.replace(" - YouTube", "")
+                    ?.trim()
+                    ?: return@runCatching null
+                if (!officialTitle.startsWith("הרב")) return@runCatching null
+
+                val initialData = extractYtInitialData(page) ?: return@runCatching null
+                val countryValues = collectYouTubeCountryValues(initialData)
+                val isIsrael = countryValues.any { value ->
+                    val normalized = value.trim().uppercase()
+                    normalized == "IL" || normalized == "ISRAEL" || normalized == "ישראל"
+                }
+                if (!isIsrael) return@runCatching null
+
+                Rabbi(officialTitle, channelId, "https://www.youtube.com/channel/$channelId", "IL")
+            }.getOrNull()
+        }.distinctBy { it.channelId }
+
+        verified to if (verified.isEmpty()) {
+            "לא נמצאו ערוצים שעברו אימות בדף הרשמי. רק שם שמתחיל ב״הרב״ ומדינה שמופיעה במפורש כישראל יאושרו."
+        } else {
+            "נמצאו " + verified.size + " ערוצים שאומתו מול דפי YouTube הרשמיים."
+        }
+    } catch (e: Exception) {
+        emptyList<Rabbi>() to ("החיפוש הציבורי נכשל: " + (e.message ?: "בדוק זמינות של שירות האיתור"))
+    }
+}
+
+private fun readYouTubeAboutPage(channelId: String): String {
+    val connection = (URL("https://www.youtube.com/channel/$channelId/about?hl=en").openConnection() as HttpURLConnection)
+    connection.connectTimeout = 12000
+    connection.readTimeout = 18000
+    connection.requestMethod = "GET"
+    connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
+    connection.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+    return try {
+        val code = connection.responseCode
+        if (code !in 200..299) throw IllegalStateException("YouTube returned HTTP $code")
+        connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val output = StringBuilder()
+            val buffer = CharArray(8192)
+            while (true) {
+                val count = reader.read(buffer)
+                if (count < 0) break
+                output.append(buffer, 0, count)
+                if (output.length > 8 * 1024 * 1024) {
+                    throw IllegalStateException("YouTube page is too large to inspect safely")
+                }
+            }
+            output.toString()
+        }
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun extractYouTubeMetaContent(html: String, property: String): String? {
+    val escaped = Regex.escape(property)
+    val patterns = listOf(
+        Regex("""<meta[^>]*property=["']$escaped["'][^>]*content=["']([^"']*)["'][^>]*>""", RegexOption.IGNORE_CASE),
+        Regex("""<meta[^>]*content=["']([^"']*)["'][^>]*property=["']$escaped["'][^>]*>""", RegexOption.IGNORE_CASE)
+    )
+    val raw = patterns.firstNotNullOfOrNull { it.find(html)?.groupValues?.getOrNull(1) } ?: return null
+    return raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+private fun extractYtInitialData(html: String): JSONObject? {
+    val marker = html.indexOf("ytInitialData")
+    if (marker < 0) return null
+    val start = html.indexOf('{', marker)
+    if (start < 0) return null
+
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (index in start until html.length) {
+        val character = html[index]
+        if (inString) {
+            if (escaped) escaped = false
+            else if (character == '\\') escaped = true
+            else if (character == '"') inString = false
+        } else {
+            when (character) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        return runCatching { JSONObject(html.substring(start, index + 1)) }.getOrNull()
+                    }
+                }
+            }
+        }
+        if (index - start > 8 * 1024 * 1024) return null
+    }
+    return null
+}
+
+private fun collectYouTubeCountryValues(root: Any?): List<String> {
+    val values = mutableListOf<String>()
+    fun textValues(value: Any?) {
+        when (value) {
+            is String -> values.add(value)
+            is JSONObject -> {
+                val keys = value.keys()
+                while (keys.hasNext()) textValues(value.opt(keys.next()))
+            }
+            is JSONArray -> for (i in 0 until value.length()) textValues(value.opt(i))
+        }
+    }
+    fun walk(value: Any?) {
+        when (value) {
+            is JSONObject -> {
+                val keys = value.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val child = value.opt(key)
+                    if (key.equals("country", true) ||
+                        key.equals("countryCode", true) ||
+                        key.equals("countryName", true)) {
+                        textValues(child)
+                    }
+                    walk(child)
+                }
+            }
+            is JSONArray -> for (i in 0 until value.length()) walk(value.opt(i))
+        }
+    }
+    walk(root)
+    return values.distinct()
 }
 
 private fun searchWithInvidious(baseUrl: String, query: String): Pair<List<Rabbi>, String> {
@@ -586,8 +747,9 @@ private fun SettingsScreen(
         item {
             SettingsSection("שירות חיפוש רבנים", "אפשר לבחור שירות אחד בכל פעם. תנאי הסינון נשארים קבועים.") {
                 ChoiceRow(
-                    listOf("YouTube רשמי", "Monid", "Invidious", "Cloudflare"),
+                    listOf("חיפוש ציבורי ללא מפתח", "YouTube רשמי", "Monid", "Invidious", "Cloudflare"),
                     when (searchProvider) {
+                        "public" -> "חיפוש ציבורי ללא מפתח"
                         "monid" -> "Monid"
                         "invidious" -> "Invidious"
                         "cloudflare" -> "Cloudflare"
@@ -595,6 +757,7 @@ private fun SettingsScreen(
                     },
                     { selected ->
                         onSearchProvider(when (selected) {
+                            "חיפוש ציבורי ללא מפתח" -> "public"
                             "Monid" -> "monid"
                             "Invidious" -> "invidious"
                             "Cloudflare" -> "cloudflare"
@@ -603,6 +766,15 @@ private fun SettingsScreen(
                     }
                 )
                 when (searchProvider) {
+                    "public" -> {
+                        OutlinedTextField(
+                            value = invidiousUrl, onValueChange = onInvidiousUrl,
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("כתובת שירות איתור ציבורי") },
+                            singleLine = true
+                        )
+                        Text("לא נדרש מפתח או חשבון. השירות מאתר ערוצים ציבורית, ואז האפליקציה בודקת את מדינת הערוץ בדף הרשמי של YouTube. ערוץ ללא מדינה מפורשת יידחה.", color = Muted, fontSize = 11.sp)
+                    }
                     "monid" -> {
                         OutlinedTextField(
                             value = monidKey, onValueChange = onMonidKey,
