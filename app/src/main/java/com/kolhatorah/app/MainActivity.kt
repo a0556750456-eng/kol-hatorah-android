@@ -483,8 +483,37 @@ private fun SettingsScreen(
             }
         }
         item {
-            SettingsSection("עדכונים", "בדיקה יומית") {
-                Text("העדכון היומי מתוכנן לשעה 12:00 לפי שעון ישראל, לאחר חיבור שירות הנתונים.", color = Muted, fontSize = 12.sp)
+            SettingsSection("עדכוני אפליקציה", "בדיקה אוטומטית מול מאגר GitHub הרשמי") {
+                var updateStatus by remember { mutableStateOf("בודק את הגרסה האחרונה במאגר...") }
+                var releaseUrl by remember { mutableStateOf("https://github.com/a0556750456-eng/kol-hatorah-android/releases") }
+                var checking by remember { mutableStateOf(false) }
+                val scope = rememberCoroutineScope()
+                fun checkForUpdates() {
+                    checking = true
+                    updateStatus = "בודק עדכונים..."
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val json = JSONObject(readApi(URL("https://api.github.com/repos/a0556750456-eng/kol-hatorah-android/releases/latest")))
+                                Pair(json.optString("tag_name"), json.optString("html_url"))
+                            }
+                        }
+                        result.onSuccess { release ->
+                            if (release.second.isNotBlank()) releaseUrl = release.second
+                            updateStatus = if (release.first.isBlank()) "לא נמצאה גרסה שפורסמה במאגר." else "הגרסה האחרונה במאגר: ${release.first} · הגרסה המותקנת: ${BuildConfig.VERSION_NAME}"
+                        }.onFailure { updateStatus = "לא ניתן לבדוק כרגע. בדוק חיבור לאינטרנט ונסה שוב." }
+                        checking = false
+                    }
+                }
+                LaunchedEffect(Unit) { checkForUpdates() }
+                Text(updateStatus, color = Muted, fontSize = 12.sp)
+                Button(onClick = { checkForUpdates() }, enabled = !checking, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)) {
+                    Text(if (checking) "בודק..." else "בדוק עדכון עכשיו")
+                }
+                OutlinedButton(onClick = { openYouTube(LocalContext.current, releaseUrl) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("פתיחת גרסאות המאגר")
+                }
+                Text("הבדיקה מתבצעת אוטומטית בכניסה להגדרות. התקנת APK מחייבת אישור משתמש, והעדכון יפעל רק אם קובץ ההתקנה פורסם וחתום באותו מפתח של האפליקציה המותקנת.", color = Muted, fontSize = 11.sp)
             }
         }
         item {
