@@ -34,6 +34,109 @@ export default {
     if (request.method !== "GET") return json({ ok: false, error: "method_not_allowed" }, 405);
 
     const url = new URL(request.url);
+
+    if (url.pathname === "/videos") {
+      const rawIds = (url.searchParams.get("channelIds") || "").split(",").map((id) => id.trim()).filter(Boolean);
+      const channelIds = [...new Set(rawIds)].filter((id) => /^UC[A-Za-z0-9_-]{10,}$/.test(id)).slice(0, 20);
+      if (!channelIds.length) return json({ ok: false, error: "approved_channel_ids_required" }, 400);
+
+      const cacheKey = new Request(url.toString(), { method: "GET" });
+      const cached = await caches.default.match(cacheKey);
+      if (cached) return cached;
+
+      try {
+        const channelsUrl = new URL("https://www.googleapis.com/youtube/v3/channels");
+        channelsUrl.search = new URLSearchParams({
+          part: "snippet,contentDetails",
+          id: channelIds.join(","),
+          key: apiKey,
+        }).toString();
+        const channelsResponse = await fetch(channelsUrl.toString());
+        const channelsBody = await channelsResponse.json();
+        if (!channelsResponse.ok) {
+          return json({ ok: false, error: "youtube_channels_failed", message: channelsBody?.error?.message || "Channel lookup failed" }, 502);
+        }
+
+        const approved = (channelsBody.items || []).filter((channel) =>
+          channelIds.includes(channel.id) &&
+          (channel.snippet?.title || "").trim().startsWith("הרב") &&
+          (channel.snippet?.country || "").toUpperCase() === "IL"
+        );
+        const allowedIds = new Set(approved.map((channel) => channel.id));
+        const uploads = approved.map((channel) => ({
+          channelId: channel.id,
+          channelName: channel.snippet.title,
+          playlistId: channel.contentDetails?.relatedPlaylists?.uploads,
+        })).filter((channel) => channel.playlistId);
+
+        const playlistResults = await Promise.all(uploads.map(async (channel) => {
+          const playlistUrl = new URL("https://www.googleapis.com/youtube/v3/playlistItems");
+          playlistUrl.search = new URLSearchParams({
+            part: "snippet,contentDetails",
+            playlistId: channel.playlistId,
+            maxResults: "15",
+            key: apiKey,
+          }).toString();
+          const response = await fetch(playlistUrl.toString());
+          const body = await response.json();
+          if (!response.ok) throw new Error(body?.error?.message || "Playlist lookup failed");
+          return (body.items || []).map((entry) => ({
+            videoId: entry.contentDetails?.videoId,
+            channelId: channel.channelId,
+            channelName: channel.channelName,
+          })).filter((entry) => entry.videoId);
+        }));
+        const candidates = playlistResults.flat();
+        const videoIds = [...new Set(candidates.map((item) => item.videoId))].slice(0, 50);
+        if (!videoIds.length) return json({ ok: true, items: [] });
+
+        const videosUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
+        videosUrl.search = new URLSearchParams({
+          part: "snippet,contentDetails,status",
+          id: videoIds.join(","),
+          key: apiKey,
+        }).toString();
+        const videosResponse = await fetch(videosUrl.toString());
+        const videosBody = await videosResponse.json();
+        if (!videosResponse.ok) {
+          return json({ ok: false, error: "youtube_videos_failed", message: videosBody?.error?.message || "Video lookup failed" }, 502);
+        }
+
+        const durationSeconds = (iso) => {
+          const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso || "");
+          if (!match) return 0;
+          return Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0);
+        };
+        const candidateMap = new Map(candidates.map((item) => [item.videoId, item]));
+        const items = (videosBody.items || []).map((video) => {
+          const owner = candidateMap.get(video.id);
+          const snippet = video.snippet || {};
+          const channelId = snippet.channelId || owner?.channelId || "";
+          const channel = approved.find((item) => item.id === channelId);
+          const duration = durationSeconds(video.contentDetails?.duration);
+          if (!owner || !allowedIds.has(channelId) || !channel || video.status?.privacyStatus !== "public" || duration <= 0) return null;
+          return {
+            videoId: video.id,
+            channelId,
+            channelName: channel.snippet.title,
+            title: snippet.title || "שיעור",
+            durationSeconds: duration,
+            thumbnailUrl: snippet.thumbnails?.medium?.url || snippet.thumbnails?.default?.url || "",
+            publishedAt: snippet.publishedAt || "",
+          };
+        }).filter(Boolean).sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
+
+        const response = json({ ok: true, items });
+        const headers = new Headers(response.headers);
+        headers.set("cache-control", "public, max-age=300");
+        const cacheable = new Response(response.body, { status: response.status, headers });
+        await caches.default.put(cacheKey, cacheable.clone());
+        return cacheable;
+      } catch (error) {
+        return json({ ok: false, error: "video_feed_failed", message: String(error?.message || error) }, 502);
+      }
+    }
+
     if (url.pathname === "/health") {
       return json({
         ok: true,
