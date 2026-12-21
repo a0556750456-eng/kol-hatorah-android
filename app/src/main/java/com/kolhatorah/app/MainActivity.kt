@@ -449,7 +449,7 @@ private fun searchWithPublicYouTube(baseUrl: String, query: String): Pair<List<R
             val name = item.optString("author").trim()
             val id = item.optString("authorId").trim()
             if (name.startsWith("הרב") && id.startsWith("UC") && id.length > 10) name to id else null
-        }.distinctBy { it.second }.take(15)
+        }.distinctBy { it.second }.take(8)
 
         val verified = candidates.mapNotNull { (_, channelId) ->
             runCatching {
@@ -484,8 +484,8 @@ private fun searchWithPublicYouTube(baseUrl: String, query: String): Pair<List<R
 
 private fun readYouTubeAboutPage(channelId: String): String {
     val connection = (URL("https://www.youtube.com/channel/$channelId/about?hl=en").openConnection() as HttpURLConnection)
-    connection.connectTimeout = 12000
-    connection.readTimeout = 18000
+    connection.connectTimeout = 8000
+    connection.readTimeout = 10000
     connection.requestMethod = "GET"
     connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
     connection.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
