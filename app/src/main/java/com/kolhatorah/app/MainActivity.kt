@@ -437,7 +437,7 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
     val failures = mutableListOf<String>()
 
     for (base in trustedInstances) {
-        if (candidateIds.size >= 12) break
+        if (candidateIds.size >= 8) break
         try {
             val url = URL(base + "/api/v1/search?q=" +
                 java.net.URLEncoder.encode(cleanQuery, "UTF-8") +
@@ -468,7 +468,7 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
     val verified = mutableListOf<Rabbi>()
     var checked = 0
     for ((channelId, _) in candidateIds) {
-        if (checked >= 12) break
+        if (checked >= 8) break
         checked++
         val accepted = runCatching {
             val page = readYouTubeAboutPage(channelId)
@@ -572,8 +572,8 @@ private fun searchWithPublicYouTube(baseUrl: String, query: String): Pair<List<R
 
 private fun readYouTubeAboutPage(channelId: String): String {
     val connection = (URL("https://www.youtube.com/channel/$channelId/about?hl=en").openConnection() as HttpURLConnection)
-    connection.connectTimeout = 8000
-    connection.readTimeout = 10000
+    connection.connectTimeout = 6000
+    connection.readTimeout = 7000
     connection.requestMethod = "GET"
     connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
     connection.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
