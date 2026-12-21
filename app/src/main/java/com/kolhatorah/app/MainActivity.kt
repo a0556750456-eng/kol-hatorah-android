@@ -56,7 +56,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = android.graphics.Color.rgb(11,16,24)
         window.navigationBarColor = android.graphics.Color.rgb(11,16,24)
-        setContent { KolHaTorahApp() }
+        setContent { KolHaravApp() }
     }
 }
 
@@ -67,7 +67,7 @@ private enum class Tab(val label: String) {
 }
 
 @Composable
-private fun KolHaTorahApp() {
+private fun KolHaravApp() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("kol_hatorah", Context.MODE_PRIVATE) }
     var selectedTab by remember { mutableStateOf(Tab.HOME) }
@@ -164,7 +164,7 @@ private fun HomeScreen(rabbis: List<Rabbi>, onAdd: () -> Unit, onOpenVideo: (Str
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("קול התורה", color = Cream, fontSize = 29.sp, fontWeight = FontWeight.Bold)
+                    Text("קול הרב", color = Cream, fontSize = 29.sp, fontWeight = FontWeight.Bold)
                     Text("השיעורים שבחרת. במקום אחד.", color = Muted, fontSize = 13.sp)
                 }
                 Box(Modifier.size(46.dp).clip(CircleShape).background(Panel2), contentAlignment = Alignment.Center) {
@@ -242,7 +242,7 @@ private fun InAppPlayerScreen(url: String, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().background(Ink)) {
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, null, tint = Gold) }
-            Text("נגן קול התורה", color = Cream, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("נגן קול הרב", color = Cream, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         if (url.isBlank()) {
             Text("לא נבחר תוכן להפעלה.", color = Muted, modifier = Modifier.padding(20.dp))
@@ -423,7 +423,7 @@ private fun SettingsScreen(
     ) {
         item {
             Text("הגדרות", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("התאמה אישית של קול התורה", color = Muted, fontSize = 13.sp)
+            Text("התאמה אישית של קול הרב", color = Muted, fontSize = 13.sp)
         }
         item {
             SettingsSection("חיבור YouTube", "מפתח YouTube Data API v3") {
@@ -518,7 +518,7 @@ private fun SettingsScreen(
             }
         }
         item {
-            Text("קול התורה · גרסה 1.0.0", color = Muted, fontSize = 11.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+            Text("קול הרב · גרסה 1.0.0", color = Muted, fontSize = 11.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
         }
     }
 }
