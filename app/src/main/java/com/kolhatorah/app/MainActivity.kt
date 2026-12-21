@@ -4,6 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -51,7 +56,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class Rabbi(val name: String, val channelId: String = "", val channelUrl: String = "")
+private data class Rabbi(val name: String, val channelId: String = "", val channelUrl: String = "", val countryCode: String = "")
 
 private enum class Tab(val label: String) {
     HOME("ראשי"), ADD("הוסף רב"), FAVORITES("מועדפים"), SETTINGS("הגדרות")
@@ -243,47 +248,113 @@ private fun CategoryCard(title: String, subtitle: String, icon: androidx.compose
 @Composable
 private fun AddRabbiScreen(apiKey: String, approved: List<Rabbi>, onApprove: (Rabbi) -> Unit) {
     var query by remember { mutableStateOf("") }
-    var manualName by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<Rabbi>>(emptyList()) }
+    var searching by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("רק ערוצים ששמם מתחיל בדיוק ב״הרב״ ושמדינת הערוץ שלהם מוגדרת ישראל (IL) יוצגו.") }
+    val scope = rememberCoroutineScope()
+
     Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("הוספת רבנים", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        Text("חפש ערוץ לפי שם. רק ערוץ ששמו מתחיל ב״הרב״ ניתן לאישור.", color = Muted, fontSize = 13.sp)
+        Text("הסינון קבוע ואינו ניתן לביטול: שם הערוץ חייב להתחיל ב״הרב״ ומדינת הערוץ חייבת להיות ישראל.", color = Muted, fontSize = 13.sp)
         OutlinedTextField(
             value = query, onValueChange = { query = it }, modifier = Modifier.fillMaxWidth(),
             placeholder = { Text("לדוגמה: הרב יגאל כהן") },
             leadingIcon = { Icon(Icons.Default.Search, null) },
             singleLine = true, shape = RoundedCornerShape(16.dp)
         )
-        if (apiKey.isBlank()) {
-            Surface(color = Panel, shape = RoundedCornerShape(16.dp)) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.Key, null, tint = Gold)
-                    Text("צריך להגדיר מפתח YouTube", color = Cream, fontWeight = FontWeight.Bold)
-                    Text("כשתוסיף את המפתח בהגדרות, נוכל להפעיל חיפוש אמיתי ביוטיוב.", color = Muted, fontSize = 13.sp)
-                }
-            }
-        } else {
-            Text("חיפוש YouTube יופעל בשלב חיבור ה-API.", color = Muted, fontSize = 12.sp)
-        }
-        Text("הוספה ידנית זמנית לבדיקת הממשק", color = Gold, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        OutlinedTextField(
-            value = manualName, onValueChange = { manualName = it },
-            modifier = Modifier.fillMaxWidth(), singleLine = true,
-            placeholder = { Text("שם הערוץ, למשל הרב ...") },
-            shape = RoundedCornerShape(16.dp)
-        )
         Button(
             onClick = {
-                val name = manualName.trim()
-                if (name.startsWith("הרב") && name.length > 3 && approved.none { it.name == name }) {
-                    onApprove(Rabbi(name))
-                    manualName = ""
+                searching = true
+                results = emptyList()
+                message = "מחפש ערוצים שעומדים בכללי הסינון..."
+                scope.launch {
+                    val found = withContext(Dispatchers.IO) { searchIsraeliRabbiChannels(apiKey, query) }
+                    results = found.first
+                    message = found.second
+                    searching = false
                 }
             },
-            enabled = manualName.trim().startsWith("הרב") && manualName.trim().length > 3,
+            enabled = apiKey.isNotBlank() && query.trim().startsWith("הרב") && query.trim().length > 3 && !searching,
             modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
-        ) { Text("אישור והוספה לרשימה") }
-        Text("הערה: הוספה ידנית היא זמנית בלבד. לאחר חיבור YouTube, האישור יתבצע מול תוצאות ערוצים אמיתיות.", color = Muted, fontSize = 11.sp)
+        ) {
+            if (searching) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            else Text("חיפוש ערוצים מאושרים בלבד")
+        }
+        if (apiKey.isBlank()) {
+            Surface(color = Panel, shape = RoundedCornerShape(16.dp)) {
+                Text("כדי לחפש ביוטיוב, יש להגדיר מפתח YouTube Data API v3 בהגדרות.", color = Muted, modifier = Modifier.padding(16.dp))
+            }
+        }
+        Text(message, color = Muted, fontSize = 12.sp)
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            items(results, key = { it.channelId }) { rabbi ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(rabbi.name, color = Cream, fontWeight = FontWeight.SemiBold)
+                        Text("ישראל · ערוץ עומד בתנאי הסף", color = Muted, fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = { onApprove(rabbi); results = results.filterNot { it.channelId == rabbi.channelId } },
+                        enabled = approved.none { it.channelId == rabbi.channelId },
+                        colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
+                    ) { Text(if (approved.any { it.channelId == rabbi.channelId }) "אושר" else "אישור") }
+                }
+            }
+        }
+    }
+}
+
+private suspend fun searchIsraeliRabbiChannels(apiKey: String, query: String): Pair<List<Rabbi>, String> {
+    if (apiKey.isBlank()) return emptyList<Rabbi>() to "חסר מפתח API."
+    if (!query.trim().startsWith("הרב") || query.trim().length <= 3) {
+        return emptyList<Rabbi>() to "החיפוש חסום: יש להתחיל את שם הרב במילים ״הרב״."
+    }
+    return try {
+        val searchUrl = URL("https://www.googleapis.com/youtube/v3/search?part=snippet&type=channel&maxResults=25&q=" +
+            java.net.URLEncoder.encode(query.trim(), "UTF-8") + "&key=" + java.net.URLEncoder.encode(apiKey, "UTF-8"))
+        val searchJson = JSONObject(readApi(searchUrl))
+        val ids = searchJson.optJSONArray("items") ?: JSONArray()
+        val channelIds = (0 until ids.length()).mapNotNull { i ->
+            ids.optJSONObject(i)?.optJSONObject("id")?.optString("channelId")?.takeIf { it.isNotBlank() }
+        }.distinct()
+        if (channelIds.isEmpty()) return emptyList<Rabbi>() to "לא נמצאו ערוצים שעומדים בתנאי החיפוש."
+        val channelUrl = URL("https://www.googleapis.com/youtube/v3/channels?part=snippet&id=" +
+            channelIds.joinToString(",") + "&key=" + java.net.URLEncoder.encode(apiKey, "UTF-8"))
+        val channelJson = JSONObject(readApi(channelUrl))
+        val items = channelJson.optJSONArray("items") ?: JSONArray()
+        val matches = (0 until items.length()).mapNotNull { i ->
+            val item = items.optJSONObject(i) ?: return@mapNotNull null
+            val snippet = item.optJSONObject("snippet") ?: return@mapNotNull null
+            val name = snippet.optString("title").trim()
+            val country = snippet.optString("country")
+            val id = item.optString("id")
+            if (name.startsWith("הרב") && country == "IL" && id.isNotBlank()) {
+                Rabbi(name, id, "https://www.youtube.com/channel/$id", country)
+            } else null
+        }
+        matches to if (matches.isEmpty()) "לא נמצאו ערוצים עם שם שמתחיל ב״הרב״ ומדינת ערוץ IL. ערוצים ללא מדינה מוגדרת נדחים."
+        else "נמצאו ${matches.size} ערוצים שעברו את שני תנאי הסינון."
+    } catch (e: Exception) {
+        emptyList<Rabbi>() to "החיפוש נכשל. בדוק את מפתח ה-API, חיבור האינטרנט והמכסה. פרטים: ${e.message ?: "שגיאה לא ידועה"}"
+    }
+}
+
+private fun readApi(url: URL): String {
+    val connection = (url.openConnection() as HttpURLConnection)
+    connection.connectTimeout = 15000
+    connection.readTimeout = 15000
+    connection.requestMethod = "GET"
+    return try {
+        val stream = if (connection.responseCode in 200..299) connection.inputStream else connection.errorStream
+        val body = stream.bufferedReader().use { it.readText() }
+        if (connection.responseCode !in 200..299) throw IllegalStateException("YouTube API: $body")
+        body
+    } finally {
+        connection.disconnect()
     }
 }
 
@@ -440,15 +511,15 @@ private fun loadRabbis(prefs: android.content.SharedPreferences): List<Rabbi> {
         val array = JSONArray(json)
         (0 until array.length()).map { i ->
             val item = array.getJSONObject(i)
-            Rabbi(item.optString("name"), item.optString("channelId"), item.optString("channelUrl"))
+            Rabbi(item.optString("name"), item.optString("channelId"), item.optString("channelUrl"), item.optString("countryCode")).takeIf { it.name.startsWith("הרב") && it.countryCode == "IL" }
         }
-    }.getOrDefault(emptyList())
+    }.getOrDefault(emptyList()).filter { it != null }.map { it!! }
 }
 
 private fun saveRabbis(prefs: android.content.SharedPreferences, rabbis: List<Rabbi>) {
     val array = JSONArray()
     rabbis.forEach { rabbi ->
-        array.put(JSONObject().put("name", rabbi.name).put("channelId", rabbi.channelId).put("channelUrl", rabbi.channelUrl))
+        array.put(JSONObject().put("name", rabbi.name).put("channelId", rabbi.channelId).put("channelUrl", rabbi.channelUrl).put("countryCode", rabbi.countryCode))
     }
     prefs.edit().putString("approved_rabbis", array.toString()).apply()
 }
