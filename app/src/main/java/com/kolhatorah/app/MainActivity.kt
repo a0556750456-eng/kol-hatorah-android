@@ -61,6 +61,16 @@ class MainActivity : ComponentActivity() {
 }
 
 private data class Rabbi(val name: String, val channelId: String = "", val channelUrl: String = "", val countryCode: String = "")
+private data class RabbiVideo(
+    val id: String,
+    val title: String,
+    val channelName: String,
+    val durationSeconds: Int,
+    val thumbnailUrl: String = ""
+) {
+    val durationLabel: String
+        get() = "%d:%02d".format(durationSeconds / 60, durationSeconds % 60)
+}
 
 private enum class Tab(val label: String) {
     HOME("ראשי"), ADD("ניהול רבנים"), FAVORITES("מועדפים"), SETTINGS("הגדרות"), PLAYER("נגן")
@@ -124,7 +134,7 @@ private fun KolHaravApp() {
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) {
                     when (selectedTab) {
-                        Tab.HOME -> HomeScreen(approved, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playerUrl = it; selectedTab = Tab.PLAYER })
+                        Tab.HOME -> HomeScreen(approved, cloudflareWorkerUrl, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playerUrl = it; selectedTab = Tab.PLAYER })
                         Tab.ADD -> AddRabbiScreen(
                             onBack = { selectedTab = Tab.SETTINGS },
                             apiKey = apiKey,
@@ -167,7 +177,54 @@ private fun KolHaravApp() {
 }
 
 @Composable
-private fun HomeScreen(rabbis: List<Rabbi>, onAdd: () -> Unit, onOpenVideo: (String) -> Unit) {
+private fun HomeScreen(
+    rabbis: List<Rabbi>,
+    workerUrl: String,
+    onAdd: () -> Unit,
+    onOpenVideo: (String) -> Unit
+) {
+    var selectedCategory by remember { mutableIntStateOf(-1) }
+    var videos by remember { mutableStateOf<List<RabbiVideo>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+
+    fun loadCategory(category: Int) {
+        selectedCategory = category
+        videos = emptyList()
+        if (workerUrl.isBlank()) {
+            status = "כדי לטעון שיעורים, יש לחבר פעם אחת Worker של YouTube בהגדרות. לאחר החיבור התוכן ייטען לפי הרבנים שאישרת בלבד."
+            return
+        }
+        val channelIds = rabbis.map { it.channelId }.filter { it.startsWith("UC") }.distinct()
+        if (channelIds.isEmpty()) {
+            status = "עדיין אין רבנים מאושרים עם מזהה ערוץ תקין. הוסף ואשר רבנים תחילה."
+            return
+        }
+        loading = true
+        status = "טוען שיעורים מהערוצים שאישרת..."
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { fetchApprovedRabbiVideos(workerUrl, channelIds) }
+            }
+            result.fold(
+                onSuccess = { all ->
+                    videos = all.filter { video ->
+                        when (category) {
+                            0 -> video.durationSeconds <= 180
+                            1 -> video.durationSeconds > 180 && video.durationSeconds <= 1200
+                            else -> video.durationSeconds > 1200
+                        }
+                    }
+                    status = if (videos.isEmpty()) "לא נמצאו כרגע סרטונים בקטגוריה הזו מהערוצים שאישרת. אפשר לנסות שוב מאוחר יותר."
+                        else "נמצאו ${videos.size} שיעורים מהערוצים המאושרים."
+                },
+                onFailure = { status = "טעינת השיעורים נכשלה: ${it.message ?: "שגיאת חיבור"}" }
+            )
+            loading = false
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 24.dp),
@@ -193,8 +250,7 @@ private fun HomeScreen(rabbis: List<Rabbi>, onAdd: () -> Unit, onOpenVideo: (Str
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("לימוד שמתחבר ליום שלך", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Text("התוכן שלך מתחיל כאן", color = Cream, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    Text("רק רבנים שאישרת יופיעו במסך הראשי.", color = Muted, fontSize = 13.sp)
-
+                    Text("יוצגו רק סרטונים מהערוצים שאישרת.", color = Muted, fontSize = 13.sp)
                 }
             }
         }
@@ -202,49 +258,67 @@ private fun HomeScreen(rabbis: List<Rabbi>, onAdd: () -> Unit, onOpenVideo: (Str
             Text("הספרייה שלך", color = Cream, fontSize = 19.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CategoryCard("שיעורים קצרים", "עד 3 דקות", Icons.Default.Bolt, Modifier.weight(1f))
-                CategoryCard("שיעורים בינוניים", "3–20 דקות", Icons.Default.Schedule, Modifier.weight(1f))
-                CategoryCard("שיעורים מלאים", "מעל 20 דקות", Icons.Default.MenuBook, Modifier.weight(1f))
+                CategoryCard("שיעורים קצרים", "עד 3 דקות", Icons.Default.Bolt, Modifier.weight(1f), selectedCategory == 0) { loadCategory(0) }
+                CategoryCard("שיעורים בינוניים", "3–20 דקות", Icons.Default.Schedule, Modifier.weight(1f), selectedCategory == 1) { loadCategory(1) }
+                CategoryCard("שיעורים מלאים", "מעל 20 דקות", Icons.Default.MenuBook, Modifier.weight(1f), selectedCategory == 2) { loadCategory(2) }
+            }
+        }
+        if (selectedCategory >= 0) {
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(listOf("שיעורים קצרים", "שיעורים בינוניים", "שיעורים מלאים")[selectedCategory],
+                        color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { loadCategory(selectedCategory) }, enabled = !loading) {
+                        Icon(Icons.Default.Refresh, null, tint = Gold)
+                        Text("רענון", color = Gold)
+                    }
+                }
+                if (loading) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
+                }
+                if (status.isNotBlank()) Text(status, color = Muted, fontSize = 12.sp)
+            }
+            items(videos, key = { it.id }) { video ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel)
+                        .clickable { onOpenVideo("https://www.youtube.com/embed/${video.id}?autoplay=1") }
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(video.title, color = Cream, fontWeight = FontWeight.SemiBold, maxLines = 2)
+                        Text(video.channelName, color = Muted, fontSize = 12.sp)
+                        Text(video.durationLabel, color = Gold, fontSize = 12.sp)
+                    }
+                    Icon(Icons.Default.PlayCircle, null, tint = Gold, modifier = Modifier.size(34.dp))
+                }
+            }
+        } else {
+            item {
+                Text("בחר אחת משלוש הקטגוריות כדי לטעון שיעורים מהערוצים שאישרת.", color = Muted, fontSize = 12.sp)
             }
         }
         item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("הרבנים שאישרת", color = Cream, fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 Text("${rabbis.size} רבנים", color = Muted, fontSize = 12.sp)
             }
-        }
-        if (rabbis.isEmpty()) {
-            item {
-                EmptyState(
-                    icon = Icons.Default.PersonSearch,
-                    title = "עדיין לא הוספת רבנים",
-                    body = "חפש רב לפי שמו, בדוק את הערוץ ואשר אותו. רק לאחר האישור הוא יופיע כאן.",
-                    button = null,
-                    onClick = {}
-                )
-            }
-        } else {
-            items(rabbis, key = { it.name }) { rabbi ->
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Panel).padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(Modifier.size(46.dp).clip(CircleShape).background(Panel2), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.Person, null, tint = Gold)
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(rabbi.name, color = Cream, fontWeight = FontWeight.SemiBold)
-                        Text("ערוץ מאושר", color = Muted, fontSize = 12.sp)
-                    }
-                    IconButton(onClick = { if (rabbi.channelUrl.isNotBlank()) onOpenVideo(rabbi.channelUrl) }) {
-                        Icon(Icons.Default.OpenInNew, null, tint = Gold)
+            if (rabbis.isEmpty()) {
+                EmptyState(Icons.Default.PersonSearch, "עדיין לא הוספת רבנים",
+                    "חפש רב, אמת את הערוץ ואשר אותו. רק הערוצים שאישרת ישמשו להצגת שיעורים.", null, {})
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rabbis.forEach { rabbi ->
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Panel).padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Person, null, tint = Gold)
+                            Spacer(Modifier.width(10.dp))
+                            Text(rabbi.name, color = Cream, modifier = Modifier.weight(1f))
+                            Text("מאושר", color = Muted, fontSize = 11.sp)
+                        }
                     }
                 }
             }
-        }
-        item {
-            Text("הסרטונים יתעדכנו לאחר חיבור YouTube API ואישור ערוצים.", color = Muted, fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
         }
     }
 }
@@ -272,9 +346,19 @@ private fun InAppPlayerScreen(url: String, onBack: () -> Unit) {
     }
 }
 @Composable
-private fun CategoryCard(title: String, subtitle: String, icon: androidx.compose.ui.graphics.vector.ImageVector, modifier: Modifier = Modifier) {
+private fun CategoryCard(
+    title: String,
+    subtitle: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    modifier: Modifier = Modifier,
+    selected: Boolean = false,
+    onClick: () -> Unit = {}
+) {
     Column(
-        modifier.clip(RoundedCornerShape(16.dp)).background(Panel).padding(horizontal = 9.dp, vertical = 13.dp),
+        modifier.clip(RoundedCornerShape(16.dp))
+            .background(if (selected) Panel2 else Panel)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 13.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
@@ -876,6 +960,26 @@ private suspend fun searchIsraeliRabbiChannels(apiKey: String, query: String): P
     } catch (e: Exception) {
         emptyList<Rabbi>() to "החיפוש נכשל. בדוק את מפתח ה-API, חיבור האינטרנט והמכסה. פרטים: ${e.message ?: "שגיאה לא ידועה"}"
     }
+}
+
+private fun fetchApprovedRabbiVideos(workerUrl: String, channelIds: List<String>): List<RabbiVideo> {
+    require(workerUrl.startsWith("https://")) { "כתובת Worker חייבת להתחיל ב-HTTPS." }
+    val ids = channelIds.distinct().take(20)
+    require(ids.isNotEmpty()) { "אין ערוצים מאושרים לטעינה." }
+    val encodedIds = java.net.URLEncoder.encode(ids.joinToString(","), "UTF-8")
+    val response = JSONObject(readApi(URL(workerUrl.trimEnd('/') + "/videos?channelIds=" + encodedIds)))
+    if (!response.optBoolean("ok")) {
+        throw IllegalStateException(response.optString("message").ifBlank { response.optString("error", "שירות הסרטונים לא זמין") })
+    }
+    val items = response.optJSONArray("items") ?: JSONArray()
+    (0 until items.length()).mapNotNull { index ->
+        val item = items.optJSONObject(index) ?: return@mapNotNull null
+        val id = item.optString("videoId")
+        val channelId = item.optString("channelId")
+        val duration = item.optInt("durationSeconds", -1)
+        if (id.isBlank() || channelId !in ids || duration <= 0) null
+        else RabbiVideo(id, item.optString("title", "שיעור"), item.optString("channelName", "רב מאושר"), duration, item.optString("thumbnailUrl"))
+    }.distinctBy { it.id }
 }
 
 private fun readApi(url: URL): String {
