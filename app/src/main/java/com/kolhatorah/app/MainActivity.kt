@@ -122,6 +122,7 @@ private fun KolHaTorahApp() {
                     when (selectedTab) {
                         Tab.HOME -> HomeScreen(approved, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playerUrl = it; selectedTab = Tab.PLAYER })
                         Tab.ADD -> AddRabbiScreen(
+                            onBack = { selectedTab = Tab.SETTINGS },
                             apiKey = apiKey,
                             approved = approved,
                             onApprove = { rabbi ->
@@ -272,7 +273,7 @@ private fun CategoryCard(title: String, subtitle: String, icon: androidx.compose
 }
 
 @Composable
-private fun AddRabbiScreen(apiKey: String, approved: List<Rabbi>, onApprove: (Rabbi) -> Unit) {
+private fun AddRabbiScreen(onBack: () -> Unit, apiKey: String, approved: List<Rabbi>, onApprove: (Rabbi) -> Unit) {
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Rabbi>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
@@ -280,7 +281,10 @@ private fun AddRabbiScreen(apiKey: String, approved: List<Rabbi>, onApprove: (Ra
     val scope = rememberCoroutineScope()
 
     Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("הוספת רבנים", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, null, tint = Gold) }
+            Text("ניהול רבנים", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        }
         Text("הסינון קבוע ואינו ניתן לביטול: שם הערוץ חייב להתחיל ב״הרב״ ומדינת הערוץ חייבת להיות ישראל.", color = Muted, fontSize = 13.sp)
         OutlinedTextField(
             value = query, onValueChange = { query = it }, modifier = Modifier.fillMaxWidth(),
