@@ -33,14 +33,28 @@ export default {
     }
     if (request.method !== "GET") return json({ ok: false, error: "method_not_allowed" }, 405);
 
+    const url = new URL(request.url);
+    if (url.pathname === "/health") {
+      return json({
+        ok: true,
+        service: "kol-harav-rabbi-search",
+        apiKeyConfigured: Boolean(env.YOUTUBE_API_KEY),
+      });
+    }
+
     const apiKey = env.YOUTUBE_API_KEY;
     if (!apiKey) return json({ ok: false, error: "server_api_key_missing" }, 500);
 
-    const url = new URL(request.url);
     const query = (url.searchParams.get("q") || "").trim();
     if (!query.startsWith("הרב") || query.length <= 3) {
       return json({ ok: false, error: "query_must_start_with_הרב" }, 400);
     }
+
+    // Cache successful searches briefly to reduce repeat calls to YouTube API.
+    const cache = caches.default;
+    const cacheKey = new Request(url.toString(), { method: "GET" });
+    const cached = await cache.match(cacheKey);
+    if (cached) return cached;
 
     try {
       const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
@@ -98,7 +112,15 @@ export default {
         })
         .filter(Boolean);
 
-      return json({ ok: true, items });
+      const response = json({ ok: true, items });
+      const headers = new Headers(response.headers);
+      headers.set("cache-control", "public, max-age=300");
+      const cacheable = new Response(response.body, {
+        status: response.status,
+        headers,
+      });
+      await cache.put(cacheKey, cacheable.clone());
+      return cacheable;
     } catch (error) {
       return json({
         ok: false,
