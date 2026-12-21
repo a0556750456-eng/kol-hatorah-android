@@ -309,7 +309,7 @@ private fun AddRabbiScreen(
         Text("הסינון קבוע ואינו ניתן לביטול: שם הערוץ חייב להתחיל ב״הרב״ ומדינת הערוץ חייבת להיות ישראל.", color = Muted, fontSize = 13.sp)
         OutlinedTextField(
             value = query, onValueChange = { query = it }, modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("לדוגמה: הרב יגאל כהן") },
+            placeholder = { Text("לדוגמה: יגאל כהן או הרב יגאל כהן") },
             leadingIcon = { Icon(Icons.Default.Search, null) },
             singleLine = true, shape = RoundedCornerShape(16.dp)
         )
@@ -327,7 +327,7 @@ private fun AddRabbiScreen(
                     searching = false
                 }
             },
-            enabled = query.trim().startsWith("הרב") && query.trim().length > 3 && !searching,
+            enabled = query.trim().length >= 2 && !searching,
             modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
         ) {
@@ -422,27 +422,56 @@ private fun searchWithMonid(apiKey: String, query: String): Pair<List<Rabbi>, St
  * Invidious project; every candidate is subsequently checked against YouTube.
  */
 private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, String> {
-    val cleanQuery = query.trim()
-    if (!cleanQuery.startsWith("הרב") || cleanQuery.length <= 3) {
-        return emptyList<Rabbi>() to "יש להקליד שם שמתחיל במילים ״הרב״."
+    val typedQuery = query.trim()
+    if (typedQuery.isBlank() || typedQuery.length < 2) {
+        return emptyList<Rabbi>() to "יש להקליד שם או חלק משם הרב."
+    }
+    val cleanQuery = if (typedQuery.startsWith("הרב")) typedQuery else "הרב $typedQuery"
+    val candidateIds = linkedMapOf<String, String>()
+    val failures = mutableListOf<String>()
+
+    val pipedInstances = listOf(
+        "https://pipedapi.kavin.rocks",
+        "https://pipedapi.leptons.xyz",
+        "https://pipedapi.nosebs.ru"
+    )
+    for (base in pipedInstances) {
+        if (candidateIds.size >= 12) break
+        try {
+            val url = URL(base + "/search?q=" +
+                java.net.URLEncoder.encode(cleanQuery, "UTF-8") + "&filter=channels")
+            val json = JSONObject(readApiWithTimeout(url, 4500, 5500))
+            val items = json.optJSONArray("items") ?: JSONArray()
+            for (index in 0 until items.length()) {
+                val item = items.optJSONObject(index) ?: continue
+                if (!item.optString("type").equals("channel", true)) continue
+                val name = (item.optString("name").takeIf { it.isNotBlank() }
+                    ?: item.optString("title")).trim()
+                val channelPath = item.optString("url").ifBlank { item.optString("uploaderUrl") }
+                val id = channelPath.substringAfter("/channel/", "").substringBefore("/")
+                    .substringBefore("?").trim()
+                if (name.startsWith("הרב") && id.startsWith("UC") && id.length > 10) {
+                    candidateIds.putIfAbsent(id, name)
+                }
+            }
+        } catch (error: Exception) {
+            failures.add("Piped " + base.substringAfter("://") + ": " + (error.message ?: "לא זמין"))
+        }
     }
 
-    val trustedInstances = listOf(
+    val invidiousInstances = listOf(
         "https://inv.nadeko.net",
         "https://invidious.nerdvpn.de",
         "https://yt.chocolatemoo53.com",
         "https://invidious.tiekoetter.com"
     )
-    val candidateIds = linkedMapOf<String, String>()
-    val failures = mutableListOf<String>()
-
-    for (base in trustedInstances) {
-        if (candidateIds.size >= 8) break
+    for (base in invidiousInstances) {
+        if (candidateIds.size >= 12) break
         try {
             val url = URL(base + "/api/v1/search?q=" +
                 java.net.URLEncoder.encode(cleanQuery, "UTF-8") +
                 "&type=channel&region=IL")
-            val array = JSONArray(readApiWithTimeout(url, 5000, 6500))
+            val array = JSONArray(readApiWithTimeout(url, 4500, 5500))
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
                 if (item.optString("type") != "channel") continue
@@ -453,21 +482,19 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
                 }
             }
         } catch (error: Exception) {
-            failures.add(base.substringAfter("://") + ": " + (error.message ?: "לא זמין"))
+            failures.add("Invidious " + base.substringAfter("://") + ": " + (error.message ?: "לא זמין"))
         }
     }
 
-    // Fallback: search YouTube's own public results page when public Invidious
-    // instances are unavailable. No third-party search server or API key is needed.
-    if (candidateIds.size < 8) {
+    if (candidateIds.size < 12) {
         runCatching {
             val searchUrl = URL("https://www.youtube.com/results?search_query=" +
                 java.net.URLEncoder.encode(cleanQuery, "UTF-8"))
-            val html = readApiWithTimeout(searchUrl, 8000, 10000)
+            val html = readApiWithTimeout(searchUrl, 7000, 9000)
             val initialData = extractYtInitialData(html)
                 ?: throw IllegalStateException("YouTube לא החזיר נתוני חיפוש קריאים")
             collectYouTubeChannelCandidates(initialData).forEach { (name, id) ->
-                if (candidateIds.size < 8 && name.startsWith("הרב") &&
+                if (candidateIds.size < 12 && name.startsWith("הרב") &&
                     id.startsWith("UC") && id.length > 10) {
                     candidateIds.putIfAbsent(id, name)
                 }
@@ -476,18 +503,15 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
     }
 
     if (candidateIds.isEmpty()) {
-        val onlyPublicInstancesFailed = failures.size >= trustedInstances.size
-        return emptyList<Rabbi>() to if (onlyPublicInstancesFailed) {
-            "לא הצלחנו לקבל תוצאות משרתי החיפוש או מחיפוש YouTube הישיר. ייתכן ש-YouTube חוסם כרגע בקשות אוטומטיות. לא אושרו ערוצים."
-        } else {
-            "לא נמצאו ערוצים מתאימים. ערוצים ללא מדינת ישראל מפורשת אינם מוצגים."
-        }
+        return emptyList<Rabbi>() to
+            "לא התקבלו תוצאות מאף שירות חיפוש. בדוק חיבור אינטרנט ונסה שוב. פירוט: " +
+            failures.take(3).joinToString(" · ").take(260)
     }
 
     val verified = mutableListOf<Rabbi>()
     var checked = 0
     for ((channelId, _) in candidateIds) {
-        if (checked >= 8) break
+        if (checked >= 12) break
         checked++
         val accepted = runCatching {
             val page = readYouTubeAboutPage(channelId)
@@ -496,7 +520,6 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
                 ?.trim()
                 ?: return@runCatching null
             if (!officialTitle.startsWith("הרב")) return@runCatching null
-
             val initialData = extractYtInitialData(page) ?: return@runCatching null
             val countryValues = collectYouTubeCountryValues(initialData)
             val hasIsraeliCountry = countryValues.any { value ->
@@ -506,7 +529,6 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
                 }
             }
             if (!hasIsraeliCountry) return@runCatching null
-
             Rabbi(officialTitle, channelId, "https://www.youtube.com/channel/$channelId", "IL")
         }.getOrNull()
         if (accepted != null) verified.add(accepted)
@@ -514,10 +536,9 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
 
     val results = verified.distinctBy { it.channelId }
     return results to if (results.isEmpty()) {
-        "נבדקו " + checked + " ערוצים, אך אף אחד מהם לא הציג מדינת ישראל מפורשת בדף הרשמי של YouTube. לא אושרו תוצאות."
+        "נמצאו $checked ערוצים בחיפוש, אבל YouTube לא הציג עבורם מדינת ישראל באופן מפורש. לכן לא אושרו תוצאות."
     } else {
-        "נמצאו " + results.size + " ערוצים מאומתים מתוך " + checked +
-            " שנבדקו. אפשר לאשר את הרבנים מהרשימה."
+        "נמצאו \${results.size} ערוצים מאומתים מתוך \${checked} שנבדקו. אפשר לאשר את הרבנים מהרשימה."
     }
 }
 
@@ -695,14 +716,14 @@ private fun extractYtInitialData(html: String): JSONObject? {
 
 private fun collectYouTubeCountryValues(root: Any?): List<String> {
     val values = mutableListOf<String>()
-    fun textValues(value: Any?) {
-        when (value) {
-            is String -> values.add(value)
-            is JSONObject -> {
-                val keys = value.keys()
-                while (keys.hasNext()) textValues(value.opt(keys.next()))
+    fun directCountryFields(obj: JSONObject) {
+        listOf("country", "countryCode", "countryName").forEach { key ->
+            val value = obj.opt(key)
+            if (value is String && value.isNotBlank()) values.add(value.trim())
+            if (value is JSONObject) {
+                val simple = value.optString("simpleText")
+                if (simple.isNotBlank()) values.add(simple.trim())
             }
-            is JSONArray -> for (i in 0 until value.length()) textValues(value.opt(i))
         }
     }
     fun walk(value: Any?) {
@@ -712,11 +733,8 @@ private fun collectYouTubeCountryValues(root: Any?): List<String> {
                 while (keys.hasNext()) {
                     val key = keys.next()
                     val child = value.opt(key)
-                    if (key.equals("country", true) ||
-                        key.equals("countryCode", true) ||
-                        key.equals("countryName", true)) {
-                        textValues(child)
-                    }
+                    if ((key == "channelMetadataRenderer" || key == "aboutChannelViewModel") &&
+                        child is JSONObject) directCountryFields(child)
                     walk(child)
                 }
             }
