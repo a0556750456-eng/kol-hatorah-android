@@ -211,8 +211,8 @@ private fun HomeScreen(
                 onSuccess = { all ->
                     videos = all.filter { video ->
                         when (category) {
-                            0 -> video.durationSeconds <= 180
-                            1 -> video.durationSeconds > 180 && video.durationSeconds <= 1200
+                            0 -> video.durationSeconds < 180
+                            1 -> video.durationSeconds >= 180 && video.durationSeconds <= 1200
                             else -> video.durationSeconds > 1200
                         }
                     }
@@ -405,7 +405,14 @@ private fun AddRabbiScreen(
                 message = "מחפש ערוצים שעומדים בכללי הסינון..."
                 scope.launch {
                     val found = withContext(Dispatchers.IO) {
-                        searchIsraeliRabbisAutomatically(query)
+                        val normalizedQuery = query.trim().let { if (it.startsWith("הרב")) it else "הרב $it" }
+                        when (searchProvider) {
+                            "cloudflare" -> searchWithCloudflare(cloudflareWorkerUrl, normalizedQuery)
+                            "monid" -> searchWithMonid(monidKey, normalizedQuery)
+                            "invidious" -> searchWithInvidious(invidiousUrl, normalizedQuery)
+                            "youtube" -> searchIsraeliRabbiChannels(apiKey, normalizedQuery)
+                            else -> searchIsraeliRabbisAutomatically(query)
+                        }
                     }
                     results = found.first
                     message = found.second
@@ -972,7 +979,7 @@ private fun fetchApprovedRabbiVideos(workerUrl: String, channelIds: List<String>
         throw IllegalStateException(response.optString("message").ifBlank { response.optString("error", "שירות הסרטונים לא זמין") })
     }
     val items = response.optJSONArray("items") ?: JSONArray()
-    (0 until items.length()).mapNotNull { index ->
+    return (0 until items.length()).mapNotNull { index ->
         val item = items.optJSONObject(index) ?: return@mapNotNull null
         val id = item.optString("videoId")
         val channelId = item.optString("channelId")
