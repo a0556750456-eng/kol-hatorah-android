@@ -299,8 +299,8 @@ private fun AddRabbiScreen(
     var results by remember { mutableStateOf<List<Rabbi>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("רק ערוצים ששמם מתחיל בדיוק ב״הרב״ ושמדינת הערוץ שלהם מוגדרת ישראל (IL) יוצגו.") }
+    var showInAppSearch by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
 
     Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -340,13 +340,41 @@ private fun AddRabbiScreen(
         }
         Text(message, color = Muted, fontSize = 12.sp)
         OutlinedButton(
-            onClick = { openYouTubeSearch(context, query) },
+            onClick = { showInAppSearch = !showInAppSearch },
             enabled = query.trim().length >= 2,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Icon(Icons.Default.PlayCircle, null)
+            Icon(Icons.Default.Search, null)
             Spacer(Modifier.width(8.dp))
-            Text("חיפוש ישיר ב-YouTube")
+            Text(if (showInAppSearch) "הסתר תוצאות YouTube" else "חיפוש YouTube בתוך האפליקציה")
+        }
+        if (showInAppSearch && query.trim().length >= 2) {
+            Surface(color = Panel, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("תוצאות YouTube בתוך קול הרב", color = Cream, fontWeight = FontWeight.SemiBold)
+                    Text("התוצאות מוצגות כאן בלי לצאת לאפליקציית YouTube. הן אינן מאושרות אוטומטית; אישור רבנים נשאר כפוף לסינון ישראל ושם ערוץ.", color = Muted, fontSize = 11.sp)
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth().height(440.dp),
+                        factory = { viewContext ->
+                            WebView(viewContext).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                webViewClient = WebViewClient()
+                                val term = query.trim().let { if (it.startsWith("הרב")) it else "הרב $it" }
+                                val url = "https://www.youtube.com/results?search_query=" +
+                                    java.net.URLEncoder.encode(term, "UTF-8")
+                                loadUrl(url)
+                            }
+                        },
+                        update = { webView ->
+                            val term = query.trim().let { if (it.startsWith("הרב")) it else "הרב $it" }
+                            val url = "https://www.youtube.com/results?search_query=" +
+                                java.net.URLEncoder.encode(term, "UTF-8")
+                            if (webView.url != url) webView.loadUrl(url)
+                        }
+                    )
+                }
+            }
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             items(results, key = { it.channelId }) { rabbi ->
@@ -1167,14 +1195,6 @@ private fun openYouTube(context: Context, url: String) {
     }
 }
 
-private fun openYouTubeSearch(context: Context, query: String) {
-    val cleanQuery = query.trim().let { if (it.startsWith("הרב")) it else "הרב $it" }
-    val searchUrl = "https://www.youtube.com/results?search_query=" +
-        java.net.URLEncoder.encode(cleanQuery, "UTF-8")
-    runCatching {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(searchUrl)))
-    }
-}
 
 private fun loadRabbis(prefs: android.content.SharedPreferences): List<Rabbi> {
     val json = prefs.getString("approved_rabbis", "[]") ?: "[]"
