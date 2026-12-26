@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -11,6 +12,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -38,7 +40,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.viewinterop.AndroidView
 import android.graphics.BitmapFactory
-import android.widget.VideoView
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
+import android.view.Surface
+import android.view.TextureView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -99,10 +104,79 @@ private data class RabbiVideo(
     val title: String,
     val channelName: String,
     val durationSeconds: Int,
-    val thumbnailUrl: String = ""
+    val thumbnailUrl: String = "",
+    val publishedAtMs: Long = 0L,
+    val publishedLabel: String = ""
 ) {
     val durationLabel: String
         get() = if (durationSeconds >= 3600) "%d:%02d:%02d".format(durationSeconds / 3600, (durationSeconds % 3600) / 60, durationSeconds % 60) else "%d:%02d".format(durationSeconds / 60, durationSeconds % 60)
+}
+
+
+/** Newest lesson first; lessons without a known date keep their source order at the end. */
+private fun List<RabbiVideo>.sortedNewestFirst(): List<RabbiVideo> =
+    withIndex()
+        .sortedWith(
+            compareByDescending<IndexedValue<RabbiVideo>> { it.value.publishedAtMs }
+                .thenBy { it.index }
+        )
+        .map { it.value }
+
+/** Converts YouTube relative dates such as "לפני 3 ימים" or "2 weeks ago" to epoch millis. */
+private fun parsePublishedAtMs(label: String, nowMs: Long = System.currentTimeMillis()): Long {
+    val text = label.lowercase().trim()
+    if (text.isBlank()) return 0L
+    val amount = Regex("""\d+""").find(text)?.value?.toLongOrNull() ?: when {
+        "יומיים" in text || "שבועיים" in text || "חודשיים" in text || "שנתיים" in text -> 2L
+        else -> 1L
+    }
+    val unitMs = when {
+        "דקה" in text || "דקות" in text || "minute" in text -> 60_000L
+        "שעה" in text || "שעות" in text || "hour" in text -> 3_600_000L
+        "יום" in text || "ימים" in text || "יומיים" in text || "day" in text -> 86_400_000L
+        "שבוע" in text || "week" in text -> 604_800_000L
+        "חודש" in text || "month" in text -> 2_592_000_000L
+        "שנה" in text || "שנים" in text || "שנתיים" in text || "year" in text -> 31_536_000_000L
+        else -> return 0L
+    }
+    return (nowMs - amount * unitMs).coerceAtLeast(0L)
+}
+
+/** Finds a relative publication label anywhere inside a YouTube renderer object. */
+private fun findPublishedLabel(value: Any?): String {
+    when (value) {
+        is JSONObject -> {
+            for (key in listOf("publishedTimeText", "publishedTime", "dateText")) {
+                val node = value.opt(key)
+                val label = when (node) {
+                    is JSONObject -> node.optString("simpleText").ifBlank {
+                        node.optJSONArray("runs")?.let { runs ->
+                            (0 until runs.length()).joinToString("") {
+                                runs.optJSONObject(it)?.optString("text").orEmpty()
+                            }
+                        }.orEmpty()
+                    }
+                    is String -> node
+                    else -> ""
+                }.trim()
+                if (label.isNotBlank()) return label
+            }
+            val keys = value.keys()
+            while (keys.hasNext()) {
+                val found = findPublishedLabel(value.opt(keys.next()))
+                if (found.isNotBlank()) return found
+            }
+        }
+        is JSONArray -> for (i in 0 until value.length()) {
+            val found = findPublishedLabel(value.opt(i))
+            if (found.isNotBlank()) return found
+        }
+        is String -> {
+            val text = value.trim()
+            if (("לפני" in text || " ago" in text.lowercase()) && text.length <= 60) return text
+        }
+    }
+    return ""
 }
 
 private object LessonCache {
@@ -112,6 +186,217 @@ private object LessonCache {
 
 private enum class Tab(val label: String) {
     HOME("ראשי"), ADD("ניהול רבנים"), FAVORITES("מועדפים"), SETTINGS("הגדרות"), PLAYER("נגן")
+}
+
+/**
+ * One playback session shared by the full player and the inline mini player.
+ * Moving between them only moves the video surface; the MediaPlayer itself
+ * is never stopped, so going back to the list keeps the lesson playing in
+ * its place in the list.
+ */
+private class LessonPlaybackController {
+    var video by mutableStateOf<RabbiVideo?>(null)
+    var playlist by mutableStateOf<List<RabbiVideo>>(emptyList())
+    var playlistIndex by mutableIntStateOf(0)
+    var streamUrl by mutableStateOf("")
+    var error by mutableStateOf("")
+    var playing by mutableStateOf(false)
+    var loading by mutableStateOf(false)
+    var positionMs by mutableIntStateOf(0)
+    var durationMs by mutableIntStateOf(0)
+    var audioOnly by mutableStateOf(false)
+    var chosenQuality by mutableStateOf("אוטומטית")
+
+    private var mediaPlayer: MediaPlayer? = null
+    private var surface: Surface? = null
+    private var surfaceTexture: SurfaceTexture? = null
+    private var loadGeneration = 0
+
+    val isActive: Boolean get() = video != null && (loading || streamUrl.isNotBlank() || error.isNotBlank())
+
+    fun attachTexture(texture: SurfaceTexture) {
+        if (surfaceTexture === texture && surface != null) return
+        surface?.release()
+        surfaceTexture = texture
+        surface = Surface(texture)
+        runCatching { mediaPlayer?.setSurface(surface) }
+    }
+
+    fun detachTexture(texture: SurfaceTexture) {
+        if (surfaceTexture !== texture) return
+        runCatching { mediaPlayer?.setSurface(null) }
+        surface?.release()
+        surface = null
+        surfaceTexture = null
+    }
+
+    fun startLesson(
+        scope: CoroutineScope,
+        newPlaylist: List<RabbiVideo>,
+        newVideo: RabbiVideo,
+        defaultAudioOnly: Boolean,
+        defaultQuality: String,
+        volumePercent: Int
+    ) {
+        if (video?.id == newVideo.id && isActive) {
+            playlist = newPlaylist
+            playlistIndex = newPlaylist.indexOfFirst { it.id == newVideo.id }.coerceAtLeast(0)
+            return
+        }
+        playlist = newPlaylist
+        playlistIndex = newPlaylist.indexOfFirst { it.id == newVideo.id }.coerceAtLeast(0)
+        video = playlist.getOrNull(playlistIndex) ?: newVideo
+        audioOnly = defaultAudioOnly
+        chosenQuality = defaultQuality
+        load(scope, volumePercent, resumeMs = 0)
+    }
+
+    fun selectLesson(scope: CoroutineScope, index: Int, volumePercent: Int) {
+        val next = playlist.getOrNull(index) ?: return
+        playlistIndex = index
+        video = next
+        load(scope, volumePercent, resumeMs = 0)
+    }
+
+    fun reload(scope: CoroutineScope, volumePercent: Int) {
+        val resume = runCatching { mediaPlayer?.currentPosition }.getOrNull() ?: positionMs
+        load(scope, volumePercent, resumeMs = resume)
+    }
+
+    private fun load(scope: CoroutineScope, volumePercent: Int, resumeMs: Int) {
+        val current = video ?: return
+        val generation = ++loadGeneration
+        loading = true
+        error = ""
+        streamUrl = ""
+        playing = false
+        positionMs = resumeMs
+        durationMs = 0
+        runCatching { mediaPlayer?.stop() }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { fetchDirectStreamUrl(current.id, chosenQuality, audioOnly) }
+            }
+            if (generation != loadGeneration) return@launch
+            loading = false
+            result.fold(
+                onSuccess = { url ->
+                    streamUrl = url
+                    prepare(url, resumeMs, volumePercent)
+                },
+                onFailure = { error = friendlyConnectionError(it) }
+            )
+        }
+    }
+
+    private fun prepare(url: String, resumeMs: Int, volumePercent: Int) {
+        runCatching {
+            val player = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
+            player.reset()
+            player.setDataSource(url)
+            player.setSurface(surface)
+            player.setOnPreparedListener { prepared ->
+                durationMs = prepared.duration.coerceAtLeast(0)
+                applyVolume(prepared, volumePercent)
+                if (resumeMs > 0) prepared.seekTo(resumeMs)
+                prepared.start()
+                playing = true
+            }
+            player.setOnCompletionListener { playing = false }
+            player.setOnErrorListener { _, _, _ ->
+                error = "הפעלת השיעור נכשלה. נסה שוב."
+                playing = false
+                true
+            }
+            player.prepareAsync()
+        }.onFailure {
+            error = "הפעלת השיעור נכשלה. נסה שוב."
+            playing = false
+        }
+    }
+
+    fun toggle() {
+        val player = mediaPlayer ?: return
+        runCatching {
+            if (player.isPlaying) {
+                player.pause()
+                playing = false
+            } else {
+                player.start()
+                playing = true
+            }
+        }
+    }
+
+    fun seekTo(targetMs: Int) {
+        val target = targetMs.coerceAtLeast(0)
+        runCatching { mediaPlayer?.seekTo(target) }
+        positionMs = target
+    }
+
+    fun seekBy(deltaMs: Int) {
+        val current = runCatching { mediaPlayer?.currentPosition }.getOrNull() ?: positionMs
+        seekTo(current + deltaMs)
+    }
+
+    fun refreshPosition() {
+        val player = mediaPlayer ?: return
+        runCatching {
+            positionMs = player.currentPosition
+            if (player.duration > 0) durationMs = player.duration
+            playing = player.isPlaying
+        }
+    }
+
+    fun stopAndClear() {
+        loadGeneration++
+        runCatching { mediaPlayer?.stop() }
+        runCatching { mediaPlayer?.reset() }
+        video = null
+        playlist = emptyList()
+        playlistIndex = 0
+        streamUrl = ""
+        error = ""
+        playing = false
+        loading = false
+        positionMs = 0
+        durationMs = 0
+    }
+
+    fun release() {
+        loadGeneration++
+        runCatching { mediaPlayer?.release() }
+        mediaPlayer = null
+        surface?.release()
+        surface = null
+        surfaceTexture = null
+    }
+}
+
+@Composable
+private fun PlayerSurface(controller: LessonPlaybackController, modifier: Modifier = Modifier) {
+    AndroidView(
+        modifier = modifier,
+        factory = { context ->
+            TextureView(context).apply {
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                        controller.attachTexture(texture)
+                    }
+                    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
+                    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                        controller.detachTexture(texture)
+                        return true
+                    }
+                    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+                }
+                if (isAvailable) surfaceTexture?.let { controller.attachTexture(it) }
+            }
+        },
+        update = { view ->
+            if (view.isAvailable) view.surfaceTexture?.let { controller.attachTexture(it) }
+        }
+    )
 }
 
 @Composable
@@ -125,13 +410,26 @@ private fun KolHaravApp() {
     var audioQuality by remember { mutableStateOf(prefs.getString("audio_quality", "אוטומטית") ?: "אוטומטית") }
     var playbackMode by remember { mutableStateOf(prefs.getString("playback_mode", "בחירה בכל סרטון") ?: "בחירה בכל סרטון") }
     var volumePercent by remember { mutableIntStateOf(prefs.getInt("volume_percent", 100).coerceIn(0, 200)) }
-    var playerVideo by remember { mutableStateOf<RabbiVideo?>(null) }
-    var playerPlaylist by remember { mutableStateOf<List<RabbiVideo>>(emptyList()) }
-    var playerIndex by remember { mutableIntStateOf(0) }
-    fun openPlaylist(playlist: List<RabbiVideo>, video: RabbiVideo) {
-        playerPlaylist = playlist
-        playerIndex = playlist.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
-        playerVideo = playlist.getOrNull(playerIndex) ?: video
+    val playback = remember { LessonPlaybackController() }
+    val playbackScope = rememberCoroutineScope()
+    var playerReturnTab by remember { mutableStateOf(Tab.HOME) }
+    DisposableEffect(playback) { onDispose { playback.release() } }
+    LaunchedEffect(playback.playing) {
+        while (playback.playing) {
+            playback.refreshPosition()
+            kotlinx.coroutines.delay(500)
+        }
+    }
+    fun openPlaylist(playlist: List<RabbiVideo>, video: RabbiVideo, origin: Tab) {
+        playerReturnTab = origin
+        playback.startLesson(
+            playbackScope,
+            playlist.sortedNewestFirst(),
+            video,
+            defaultAudioOnly = playbackMode == "אודיו",
+            defaultQuality = if (playbackMode == "אודיו") audioQuality else videoQuality,
+            volumePercent = volumePercent
+        )
         selectedTab = Tab.PLAYER
     }
 
@@ -175,7 +473,7 @@ private fun KolHaravApp() {
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) {
                     when (selectedTab) {
-                        Tab.HOME -> HomeScreen(approved, favorites, onToggleFavorite = { rabbi -> favorites = if (rabbi.channelId in favorites) favorites - rabbi.channelId else favorites + rabbi.channelId; prefs.edit().putStringSet("favorites", favorites).commit() }, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playlist, video -> openPlaylist(playlist, video) })
+                        Tab.HOME -> HomeScreen(approved, favorites, onToggleFavorite = { rabbi -> favorites = if (rabbi.channelId in favorites) favorites - rabbi.channelId else favorites + rabbi.channelId; prefs.edit().putStringSet("favorites", favorites).commit() }, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playlist, video -> openPlaylist(playlist, video, Tab.HOME) }, playback = playback, onExpandPlayer = { playerReturnTab = Tab.HOME; selectedTab = Tab.PLAYER })
                         Tab.ADD -> AddRabbiScreen(
                             onBack = { selectedTab = Tab.SETTINGS },
                             approved = approved,
@@ -186,18 +484,16 @@ private fun KolHaravApp() {
                         )
                         Tab.FAVORITES -> FavoritesScreen(
                             approved.filter { favorites.contains(it.channelId) || favorites.contains(it.name) },
-                            onOpenVideo = { playlist, video -> openPlaylist(playlist, video) }
+                            onOpenVideo = { playlist, video -> openPlaylist(playlist, video, Tab.FAVORITES) },
+                            playback = playback,
+                            onExpandPlayer = { playerReturnTab = Tab.FAVORITES; selectedTab = Tab.PLAYER }
                         )
                         Tab.PLAYER -> InAppPlayerScreen(
-                            playerVideo, playerPlaylist, playerIndex,
-                            videoQuality, audioQuality, playbackMode, volumePercent,
-                            onSelectVideo = { index ->
-                                playerPlaylist.getOrNull(index)?.let { next ->
-                                    playerIndex = index
-                                    playerVideo = next
-                                }
-                            },
-                            onBack = { selectedTab = Tab.HOME }
+                            playback,
+                            videoQuality, audioQuality, volumePercent,
+                            onSelectVideo = { index -> playback.selectLesson(playbackScope, index, volumePercent) },
+                            onReload = { playback.reload(playbackScope, volumePercent) },
+                            onBack = { selectedTab = playerReturnTab }
                         )
                         Tab.SETTINGS -> SettingsScreen(
                             videoQuality, { videoQuality = it; prefs.edit().putString("video_quality", it).apply() },
@@ -223,7 +519,9 @@ private fun HomeScreen(
     favorites: Set<String>,
     onToggleFavorite: (Rabbi) -> Unit,
     onAdd: () -> Unit,
-    onOpenVideo: (List<RabbiVideo>, RabbiVideo) -> Unit
+    onOpenVideo: (List<RabbiVideo>, RabbiVideo) -> Unit,
+    playback: LessonPlaybackController,
+    onExpandPlayer: () -> Unit
 ) {
     var selectedCategory by remember { mutableIntStateOf(-1) }
     val cacheKey = rabbis.joinToString(",") { it.channelId }
@@ -266,7 +564,7 @@ private fun HomeScreen(
 
     LaunchedEffect(rabbis.map { it.channelId }) { load() }
 
-    val videos = allVideos.filter { video ->
+    val videos = allVideos.sortedNewestFirst().filter { video ->
         when (selectedCategory) {
             0 -> video.durationSeconds < 180
             1 -> video.durationSeconds >= 180 && video.durationSeconds <= 1200
@@ -321,7 +619,7 @@ private fun HomeScreen(
             }
         }
         items(videos, key = { it.id }) { video ->
-            VideoCard(video) { onOpenVideo(videos, video) }
+            VideoCard(video, playback, onExpandPlayer) { onOpenVideo(videos, video) }
         }
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -356,30 +654,96 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun VideoCard(video: RabbiVideo, onClick: () -> Unit) {
+private fun VideoCard(
+    video: RabbiVideo,
+    playback: LessonPlaybackController,
+    onExpandPlayer: () -> Unit,
+    onClick: () -> Unit
+) {
+    val isCurrent = playback.video?.id == video.id && playback.isActive
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Panel)
-            .clickable(onClick = onClick)
+            .clickable { if (isCurrent) onExpandPlayer() else onClick() }
     ) {
-        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Panel2)) {
-            LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
-            Box(
-                Modifier.align(Alignment.Center).size(54.dp).clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.55f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = "הפעל שיעור", tint = Color.White, modifier = Modifier.size(32.dp))
+        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
+            if (isCurrent && !playback.audioOnly && playback.streamUrl.isNotBlank()) {
+                // Inline mini player: the same playback session continues here,
+                // in this lesson's place in the list, with the rest below.
+                PlayerSurface(playback, Modifier.fillMaxSize())
+            } else {
+                LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
+            }
+            if (!isCurrent) {
+                Box(
+                    Modifier.align(Alignment.Center).size(54.dp).clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = "הפעל שיעור", tint = Color.White, modifier = Modifier.size(32.dp))
+                }
+            }
+            if (isCurrent && playback.loading) {
+                CircularProgressIndicator(Modifier.align(Alignment.Center), color = Gold)
             }
             Box(
                 Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(RoundedCornerShape(6.dp))
                     .background(Color.Black.copy(alpha = 0.7f)).padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
-                Text(video.durationLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (isCurrent && playback.durationMs > 0)
+                        "${formatPlaybackTime(playback.positionMs)} / ${formatPlaybackTime(playback.durationMs)}"
+                    else video.durationLabel,
+                    color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold
+                )
             }
+        }
+        if (isCurrent && playback.durationMs > 0) {
+            LinearProgressIndicator(
+                progress = { (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
+                color = Gold,
+                trackColor = Panel2
+            )
         }
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(video.title, color = Cream, fontWeight = FontWeight.SemiBold, maxLines = 2)
-            Text(video.channelName, color = Muted, fontSize = 12.sp)
+            Text(
+                if (video.publishedLabel.isBlank()) video.channelName
+                else "${video.channelName} · ${video.publishedLabel}",
+                color = Muted, fontSize = 12.sp
+            )
+            if (isCurrent) {
+                if (playback.error.isNotBlank()) {
+                    Text(playback.error, color = Color(0xFFE58D83), fontSize = 12.sp)
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { playback.toggle() }) {
+                            Icon(
+                                if (playback.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (playback.playing) "השהיה" else "הפעלה",
+                                tint = Gold
+                            )
+                        }
+                        Text(
+                            if (playback.playing) "מתנגן כאן ברשימה" else "מושהה כאן ברשימה",
+                            color = Gold, fontSize = 12.sp
+                        )
+                    }
+                    Row {
+                        IconButton(onClick = onExpandPlayer) {
+                            Icon(Icons.Default.Fullscreen, contentDescription = "פתח נגן מלא", tint = Gold)
+                        }
+                        IconButton(onClick = { playback.stopAndClear() }) {
+                            Icon(Icons.Default.Close, contentDescription = "סגור נגן", tint = Muted)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -420,72 +784,26 @@ private fun LessonThumbnail(url: String, modifier: Modifier = Modifier) {
 
 @Composable
 private fun InAppPlayerScreen(
-    video: RabbiVideo?,
-    playlist: List<RabbiVideo>,
-    playlistIndex: Int,
+    playback: LessonPlaybackController,
     videoQuality: String,
     audioQuality: String,
-    playbackMode: String,
     volumePercent: Int,
     onSelectVideo: (Int) -> Unit,
+    onReload: () -> Unit,
     onBack: () -> Unit
 ) {
-    var streamUrl by remember(video?.id) { mutableStateOf("") }
-    var error by remember(video?.id) { mutableStateOf("") }
-    var playing by remember(video?.id) { mutableStateOf(false) }
-    var positionMs by remember(video?.id) { mutableIntStateOf(0) }
-    var durationMs by remember(video?.id) { mutableIntStateOf(0) }
-    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
-    var audioOnly by remember(video?.id, playbackMode) { mutableStateOf(playbackMode == "אודיו") }
-    var chosenQuality by remember(video?.id, videoQuality, audioQuality) {
-        mutableStateOf(if (playbackMode == "אודיו") audioQuality else videoQuality)
-    }
-    var resumeMs by remember(video?.id) { mutableIntStateOf(0) }
+    val video = playback.video
+    val playlist = playback.playlist
+    val playlistIndex = playback.playlistIndex
     var dragTotal by remember(video?.id) { mutableStateOf(0f) }
-    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(video?.id, audioOnly, chosenQuality) {
-        val current = video ?: return@LaunchedEffect
-        error = ""
-        val result = withContext(Dispatchers.IO) {
-            runCatching { fetchDirectStreamUrl(current.id, chosenQuality, audioOnly) }
-        }
-        result.fold(
-            onSuccess = { url ->
-                streamUrl = url
-                videoViewRef?.let { view ->
-                    view.setVideoURI(Uri.parse(url))
-                    view.setOnPreparedListener { player ->
-                        durationMs = player.duration
-                        applyVolume(player, volumePercent)
-                        if (resumeMs > 0) view.seekTo(resumeMs)
-                        view.start()
-                        playing = true
-                    }
-                }
-            },
-            onFailure = { error = friendlyConnectionError(it) }
-        )
-    }
-
-    LaunchedEffect(playing) {
-        while (playing) {
-            videoViewRef?.let { view ->
-                positionMs = view.currentPosition
-                if (view.duration > 0) durationMs = view.duration
-            }
-            kotlinx.coroutines.delay(500)
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { videoViewRef?.stopPlayback() }
-    }
+    // Back minimizes to the list; playback continues inline there.
+    BackHandler { onBack() }
 
     Column(Modifier.fillMaxSize().background(Ink)) {
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { videoViewRef?.stopPlayback(); onBack() }) {
-                Icon(Icons.Default.ArrowBack, null, tint = Gold)
+            IconButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, contentDescription = "חזרה לרשימה, הניגון ממשיך", tint = Gold)
             }
             Text("נגן קול הרב", color = Cream, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
@@ -495,11 +813,10 @@ private fun InAppPlayerScreen(
         }
         Box(
             Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)
-                .pointerInput(video?.id, playlistIndex, playlist.size) {
+                .pointerInput(video.id, playlistIndex, playlist.size) {
                     detectHorizontalDragGestures(
                         onDragStart = { dragTotal = 0f },
                         onDragEnd = {
-                            // RTL: swipe left = next lesson, swipe right = previous.
                             when {
                                 dragTotal < -80f && playlistIndex < playlist.lastIndex ->
                                     onSelectVideo(playlistIndex + 1)
@@ -512,49 +829,29 @@ private fun InAppPlayerScreen(
                     )
                 }
         ) {
-            if (streamUrl.isNotBlank()) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { context ->
-                        VideoView(context).apply {
-                            videoViewRef = this
-                            setVideoURI(Uri.parse(streamUrl))
-                            setOnPreparedListener { player ->
-                                durationMs = player.duration
-                                applyVolume(player, volumePercent)
-                                if (resumeMs > 0) seekTo(resumeMs)
-                                start()
-                                playing = true
-                            }
-                            setOnCompletionListener { playing = false }
-                            setOnErrorListener { _, _, _ ->
-                                error = "הפעלת השיעור נכשלה. נסה שוב."
-                                playing = false
-                                true
-                            }
-                        }
-                    },
-                    update = { view -> videoViewRef = view }
-                )
-            }
-            if (audioOnly) {
+            if (!playback.audioOnly && playback.streamUrl.isNotBlank()) {
+                PlayerSurface(playback, Modifier.fillMaxSize())
+            } else {
                 LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
+            }
+            if (playback.audioOnly) {
                 Box(
                     Modifier.align(Alignment.BottomStart).padding(10.dp)
                         .clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(alpha = 0.65f))
                         .padding(horizontal = 8.dp, vertical = 3.dp)
-                ) { Text("אודיו בלבד · איכות $chosenQuality", color = Color.White, fontSize = 11.sp) }
+                ) { Text("אודיו בלבד · איכות ${playback.chosenQuality}", color = Color.White, fontSize = 11.sp) }
             }
-            if (streamUrl.isBlank()) {
-                if (!audioOnly) LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
-                if (error.isBlank()) {
-                    CircularProgressIndicator(Modifier.align(Alignment.Center), color = Gold)
-                }
+            if (playback.loading) {
+                CircularProgressIndicator(Modifier.align(Alignment.Center), color = Gold)
             }
         }
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(video.title, color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text(video.channelName, color = Muted, fontSize = 13.sp)
+            Text(
+                if (video.publishedLabel.isBlank()) video.channelName
+                else "${video.channelName} · ${video.publishedLabel}",
+                color = Muted, fontSize = 13.sp
+            )
             if (playlist.size > 1) {
                 Row(
                     Modifier.fillMaxWidth(),
@@ -569,10 +866,7 @@ private fun InAppPlayerScreen(
                         Spacer(Modifier.width(4.dp))
                         Text("שיעור קודם")
                     }
-                    Text(
-                        "${playlistIndex + 1} מתוך ${playlist.size}",
-                        color = Muted, fontSize = 12.sp
-                    )
+                    Text("${playlistIndex + 1} מתוך ${playlist.size}", color = Muted, fontSize = 12.sp)
                     OutlinedButton(
                         onClick = { onSelectVideo(playlistIndex + 1) },
                         enabled = playlistIndex < playlist.lastIndex
@@ -583,65 +877,55 @@ private fun InAppPlayerScreen(
                     }
                 }
                 Text(
-                    "אפשר גם להחליק ימינה או שמאלה על התמונה למעבר בין שיעורים, בלי לטעון מחדש את כל הרשימה.",
+                    "אפשר גם להחליק ימינה או שמאלה על התמונה למעבר בין שיעורים. חזרה לרשימה לא עוצרת את הניגון, הוא ממשיך במקום השיעור ברשימה.",
                     color = Muted, fontSize = 11.sp
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(selected = !audioOnly, onClick = {
-                    resumeMs = videoViewRef?.currentPosition ?: positionMs
-                    chosenQuality = videoQuality; audioOnly = false
+                FilterChip(selected = !playback.audioOnly, onClick = {
+                    if (playback.audioOnly) {
+                        playback.audioOnly = false
+                        playback.chosenQuality = videoQuality
+                        onReload()
+                    }
                 }, label = { Text("וידאו") })
-                FilterChip(selected = audioOnly, onClick = {
-                    resumeMs = videoViewRef?.currentPosition ?: positionMs
-                    chosenQuality = audioQuality; audioOnly = true
+                FilterChip(selected = playback.audioOnly, onClick = {
+                    if (!playback.audioOnly) {
+                        playback.audioOnly = true
+                        playback.chosenQuality = audioQuality
+                        onReload()
+                    }
                 }, label = { Text("אודיו") })
                 listOf("רגילה", "אוטומטית", "גבוהה").forEach { quality ->
-                    FilterChip(selected = chosenQuality == quality, onClick = {
-                        resumeMs = videoViewRef?.currentPosition ?: positionMs
-                        chosenQuality = quality
+                    FilterChip(selected = playback.chosenQuality == quality, onClick = {
+                        if (playback.chosenQuality != quality) {
+                            playback.chosenQuality = quality
+                            onReload()
+                        }
                     }, label = { Text(quality, fontSize = 11.sp) })
                 }
             }
             Text(
-                if (audioOnly) "מנגן אודיו בלבד באיכות $chosenQuality" else "מנגן וידאו באיכות $chosenQuality",
+                if (playback.audioOnly) "מנגן אודיו בלבד באיכות ${playback.chosenQuality}"
+                else "מנגן וידאו באיכות ${playback.chosenQuality}",
                 color = Muted, fontSize = 11.sp
             )
-            if (error.isNotBlank()) {
-                Text(error, color = Color(0xFFE58D83), fontSize = 13.sp)
+            if (playback.error.isNotBlank()) {
+                Text(playback.error, color = Color(0xFFE58D83), fontSize = 13.sp)
                 Button(
-                    onClick = {
-                        scope.launch {
-                            error = ""
-                            val result = withContext(Dispatchers.IO) {
-                                runCatching { fetchDirectStreamUrl(video.id, chosenQuality, audioOnly) }
-                            }
-                            result.fold(
-                                onSuccess = { url ->
-                                    streamUrl = url
-                                    videoViewRef?.setVideoURI(Uri.parse(url))
-                                    videoViewRef?.start()
-                                    playing = true
-                                },
-                                onFailure = { error = friendlyConnectionError(it) }
-                            )
-                        }
-                    },
+                    onClick = onReload,
                     colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
                 ) { Text("נסה שוב") }
             }
-            if (durationMs > 0) {
+            if (playback.durationMs > 0) {
                 Slider(
-                    value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-                    onValueChange = { value ->
-                        positionMs = value.toInt()
-                        videoViewRef?.seekTo(value.toInt())
-                    },
-                    valueRange = 0f..durationMs.toFloat()
+                    value = playback.positionMs.toFloat().coerceIn(0f, playback.durationMs.toFloat()),
+                    onValueChange = { value -> playback.seekTo(value.toInt()) },
+                    valueRange = 0f..playback.durationMs.toFloat()
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(formatPlaybackTime(positionMs), color = Muted, fontSize = 12.sp)
-                    Text(formatPlaybackTime(durationMs), color = Muted, fontSize = 12.sp)
+                    Text(formatPlaybackTime(playback.positionMs), color = Muted, fontSize = 12.sp)
+                    Text(formatPlaybackTime(playback.durationMs), color = Muted, fontSize = 12.sp)
                 }
             }
             Row(
@@ -649,38 +933,27 @@ private fun InAppPlayerScreen(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = {
-                    videoViewRef?.let { view ->
-                        val target = (view.currentPosition - 15000).coerceAtLeast(0)
-                        view.seekTo(target); positionMs = target
-                    }
-                }) { Icon(Icons.Default.Replay10, contentDescription = "חזרה 15 שניות", tint = Gold, modifier = Modifier.size(32.dp)) }
+                IconButton(onClick = { playback.seekBy(-15000) }) {
+                    Icon(Icons.Default.Replay10, contentDescription = "חזרה 15 שניות", tint = Gold, modifier = Modifier.size(32.dp))
+                }
                 Spacer(Modifier.width(16.dp))
                 Button(
-                    onClick = {
-                        videoViewRef?.let { view ->
-                            if (view.isPlaying) { view.pause(); playing = false }
-                            else { view.start(); playing = true }
-                        }
-                    },
+                    onClick = { playback.toggle() },
                     colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink),
                     shape = CircleShape,
                     modifier = Modifier.size(64.dp),
                     contentPadding = PaddingValues(0.dp)
                 ) {
                     Icon(
-                        if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (playing) "השהיה" else "הפעלה",
+                        if (playback.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (playback.playing) "השהיה" else "הפעלה",
                         modifier = Modifier.size(34.dp)
                     )
                 }
                 Spacer(Modifier.width(16.dp))
-                IconButton(onClick = {
-                    videoViewRef?.let { view ->
-                        val target = view.currentPosition + 15000
-                        view.seekTo(target); positionMs = target
-                    }
-                }) { Icon(Icons.Default.Forward10, contentDescription = "קדימה 15 שניות", tint = Gold, modifier = Modifier.size(32.dp)) }
+                IconButton(onClick = { playback.seekBy(15000) }) {
+                    Icon(Icons.Default.Forward10, contentDescription = "קדימה 15 שניות", tint = Gold, modifier = Modifier.size(32.dp))
+                }
             }
         }
     }
@@ -1309,7 +1582,7 @@ private fun fetchApprovedRabbiVideos(rabbis: List<Rabbi>): List<RabbiVideo> {
                 ?: "לא הצלחנו לטעון שיעורים כרגע. נסה שוב."
         )
     }
-    return videos.distinctBy { it.id }
+    return videos.distinctBy { it.id }.sortedNewestFirst()
 }
 
 private fun collectChannelVideos(root: JSONObject, channelName: String): List<RabbiVideo> {
@@ -1368,7 +1641,9 @@ private fun collectChannelVideos(root: JSONObject, channelName: String): List<Ra
                         found.putIfAbsent(
                             id,
                             RabbiVideo(id, title, channelName, duration,
-                                "https://i.ytimg.com/vi/$id/hqdefault.jpg")
+                                "https://i.ytimg.com/vi/$id/hqdefault.jpg",
+                                parsePublishedAtMs(findPublishedLabel(lockup)),
+                                findPublishedLabel(lockup))
                         )
                     }
                 }
@@ -1380,7 +1655,9 @@ private fun collectChannelVideos(root: JSONObject, channelName: String): List<Ra
                         found.putIfAbsent(
                             id,
                             RabbiVideo(id, title, channelName, duration,
-                                "https://i.ytimg.com/vi/$id/hqdefault.jpg")
+                                "https://i.ytimg.com/vi/$id/hqdefault.jpg",
+                                parsePublishedAtMs(findPublishedLabel(video)),
+                                findPublishedLabel(video))
                         )
                     }
                 }
@@ -1391,7 +1668,7 @@ private fun collectChannelVideos(root: JSONObject, channelName: String): List<Ra
         }
     }
     walk(root)
-    return found.values.toList()
+    return found.values.toList().sortedNewestFirst()
 }
 
 /** Search results filtered strictly to lessons whose title/channel match the rabbi name. */
@@ -1432,7 +1709,9 @@ private fun collectSearchVideos(root: JSONObject, rabbiName: String): List<Rabbi
                         found.putIfAbsent(
                             id,
                             RabbiVideo(id, title, rabbiName, duration,
-                                "https://i.ytimg.com/vi/$id/hqdefault.jpg")
+                                "https://i.ytimg.com/vi/$id/hqdefault.jpg",
+                                parsePublishedAtMs(findPublishedLabel(lockup)),
+                                findPublishedLabel(lockup))
                         )
                     }
                 }
@@ -1450,7 +1729,9 @@ private fun collectSearchVideos(root: JSONObject, rabbiName: String): List<Rabbi
                         found.putIfAbsent(
                             id,
                             RabbiVideo(id, title, channel.ifBlank { rabbiName }, duration,
-                                "https://i.ytimg.com/vi/$id/hqdefault.jpg")
+                                "https://i.ytimg.com/vi/$id/hqdefault.jpg",
+                                parsePublishedAtMs(findPublishedLabel(video)),
+                                findPublishedLabel(video))
                         )
                     }
                 }
@@ -1461,7 +1742,7 @@ private fun collectSearchVideos(root: JSONObject, rabbiName: String): List<Rabbi
         }
     }
     walk(root)
-    return found.values.toList()
+    return found.values.toList().sortedNewestFirst()
 }
 
 private fun readApi(url: URL): String {
@@ -1482,7 +1763,12 @@ private fun readApi(url: URL): String {
 
 
 @Composable
-private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (List<RabbiVideo>, RabbiVideo) -> Unit) {
+private fun FavoritesScreen(
+    rabbis: List<Rabbi>,
+    onOpenVideo: (List<RabbiVideo>, RabbiVideo) -> Unit,
+    playback: LessonPlaybackController,
+    onExpandPlayer: () -> Unit
+) {
     val cacheKey = "fav:" + rabbis.joinToString(",") { it.channelId }
     var videos by remember {
         mutableStateOf(if (LessonCache.key == cacheKey) LessonCache.videos else emptyList())
@@ -1519,6 +1805,7 @@ private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (List<RabbiVideo>,
         loading = false
     }
 
+    val sortedVideos = videos.sortedNewestFirst()
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(20.dp),
@@ -1535,8 +1822,8 @@ private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (List<RabbiVideo>,
                 EmptyState(Icons.Default.BookmarkBorder, "אין עדיין מועדפים", "אפשר לסמן רבנים כמועדפים במסך הראשי.", null, {})
             }
         }
-        items(videos, key = { it.id }) { video ->
-            VideoCard(video) { onOpenVideo(videos, video) }
+        items(sortedVideos, key = { it.id }) { video ->
+            VideoCard(video, playback, onExpandPlayer) { onOpenVideo(sortedVideos, video) }
         }
     }
 }
@@ -1548,6 +1835,7 @@ private fun SettingsScreen(
     playbackMode: String, onPlaybackMode: (String) -> Unit,
     rabbis: List<Rabbi>, onAddRabbi: () -> Unit, volumePercent: Int, onVolumeChange: (Int) -> Unit, onRemove: (Rabbi) -> Unit
 ) {
+    val sortedVideos = videos.sortedNewestFirst()
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(20.dp),
