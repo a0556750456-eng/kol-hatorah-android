@@ -395,7 +395,7 @@ private fun InAppPlayerScreen(video: RabbiVideo?, onBack: () -> Unit) {
         }
         result.fold(
             onSuccess = { streamUrl = it },
-            onFailure = { error = "לא הצלחנו לטעון את השיעור כרגע. בדוק חיבור אינטרנט ונסה שוב." }
+            onFailure = { error = friendlyConnectionError(it) }
         )
     }
 
@@ -473,7 +473,7 @@ private fun InAppPlayerScreen(video: RabbiVideo?, onBack: () -> Unit) {
                                     videoViewRef?.start()
                                     playing = true
                                 },
-                                onFailure = { error = "לא הצלחנו לטעון את השיעור כרגע. בדוק חיבור אינטרנט ונסה שוב." }
+                                onFailure = { error = friendlyConnectionError(it) }
                             )
                         }
                     },
@@ -757,7 +757,7 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
             .distinctBy { it.second }
             .take(12)
     } catch (error: Exception) {
-        return emptyList<Rabbi>() to "החיפוש החינמי נכשל: ${error.message ?: "בדוק חיבור אינטרנט ונסה שוב"}"
+        return emptyList<Rabbi>() to friendlyConnectionError(error)
     }
 
     if (candidates.isEmpty()) {
@@ -826,35 +826,72 @@ private fun collectYouTubeChannelCandidates(root: JSONObject): List<Pair<String,
     return found.map { (id, name) -> name to id }
 }
 
-private fun readYouTubePage(url: URL): String {
-    val connection = url.openConnection() as HttpURLConnection
-    connection.connectTimeout = 8000
-    connection.readTimeout = 10000
-    connection.requestMethod = "GET"
-    connection.setRequestProperty(
-        "User-Agent",
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
-    )
-    connection.setRequestProperty("Accept-Language", "he-IL,he;q=0.9,en;q=0.8")
-    return try {
-        val code = connection.responseCode
-        if (code !in 200..299) throw IllegalStateException("השרת החזיר שגיאה $code")
-        connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-            val output = StringBuilder()
-            val buffer = CharArray(8192)
-            while (true) {
-                val count = reader.read(buffer)
-                if (count < 0) break
-                output.append(buffer, 0, count)
-                if (output.length > 8 * 1024 * 1024) {
-                    throw IllegalStateException("הדף גדול מדי לבדיקה בטוחה")
-                }
-            }
-            output.toString()
+/** Plain-Hebrew reason, so weak reception is not confused with a YouTube block. */
+private fun friendlyConnectionError(error: Throwable): String = when (error) {
+    is java.net.UnknownHostException ->
+        "לא הצלחנו להגיע ליוטיוב: אין קליטה או שהרשת חוסמת את הכתובת. נסה שוב כשיש קליטה."
+    is java.net.SocketTimeoutException ->
+        "החיבור ליוטיוב איטי מדי ולא הסתיים בזמן, כנראה בגלל קליטה חלשה. נסה שוב."
+    is java.net.ConnectException ->
+        "לא הצלחנו להתחבר ליוטיוב. בדוק קליטה או Wi-Fi ונסה שוב."
+    is javax.net.ssl.SSLException ->
+        "החיבור המאובטח ליוטיוב נכשל, כנראה בגלל רשת או סינון. נסה רשת אחרת."
+    else -> {
+        val message = error.message.orEmpty()
+        when {
+            message.contains("429") -> "יוטיוב הגביל זמנית את הבקשות מהמכשיר. זו לא בעיית קליטה, נסה שוב בעוד כמה דקות."
+            message.contains("403") -> "יוטיוב חסם זמנית את הבקשה מהמכשיר. זו לא בעיית קליטה, נסה שוב בעוד כמה דקות."
+            message.isNotBlank() -> "טעינת השיעורים נכשלה: $message"
+            else -> "טעינת השיעורים נכשלה. נסה שוב."
         }
-    } finally {
-        connection.disconnect()
     }
+}
+
+private fun readYouTubePage(url: URL): String {
+    var lastError: Exception? = null
+    // Weak reception gets real retries instead of one short attempt.
+    for (attempt in 1..3) {
+        try {
+            val connection = url.openConnection() as HttpURLConnection
+            connection.connectTimeout = 12000
+            connection.readTimeout = 20000
+            connection.requestMethod = "GET"
+            connection.setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
+            )
+            connection.setRequestProperty("Accept-Language", "he-IL,he;q=0.9,en;q=0.8")
+            connection.setRequestProperty("Accept", "text/html,application/xhtml+xml")
+            connection.setRequestProperty("Cookie", "CONSENT=YES+cb.20240101-00-p0.he+FX+1; SOCS=CAI")
+            try {
+                val code = connection.responseCode
+                if (code !in 200..299) throw IllegalStateException("השרת החזיר שגיאה $code")
+                return connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    val output = StringBuilder()
+                    val buffer = CharArray(8192)
+                    while (true) {
+                        val count = reader.read(buffer)
+                        if (count < 0) break
+                        output.append(buffer, 0, count)
+                        if (output.length > 8 * 1024 * 1024) {
+                            throw IllegalStateException("הדף גדול מדי לבדיקה בטוחה")
+                        }
+                    }
+                    output.toString()
+                }
+            } finally {
+                connection.disconnect()
+            }
+        } catch (error: Exception) {
+            lastError = error
+            val message = error.message.orEmpty()
+            val retryable = error is java.io.IOException ||
+                message.contains("429") || Regex("שגיאה 5\\d\\d").containsMatchIn(message)
+            if (!retryable || attempt == 3) throw error
+            Thread.sleep(if (attempt == 1) 1000 else 2500)
+        }
+    }
+    throw lastError ?: IllegalStateException("טעינת השיעורים נכשלה")
 }
 
 private fun extractYouTubeMetaContent(html: String, property: String): String? {
@@ -946,6 +983,7 @@ private fun fetchApprovedRabbiVideos(rabbis: List<Rabbi>): List<RabbiVideo> {
 
     val videos = mutableListOf<RabbiVideo>()
     var failures = 0
+    var lastError: Throwable? = null
     approved.forEach { rabbi ->
         val result = runCatching {
             if (rabbi.isNameOnly) {
@@ -966,10 +1004,13 @@ private fun fetchApprovedRabbiVideos(rabbis: List<Rabbi>): List<RabbiVideo> {
                 collectChannelVideos(initialData, rabbi.name)
             }
         }
-        result.onSuccess { videos += it }.onFailure { failures++ }
+        result.onSuccess { videos += it }.onFailure { failures++; lastError = it }
     }
     if (videos.isEmpty() && failures == approved.size) {
-        throw IllegalStateException("לא הצלחנו לטעון שיעורים כרגע. בדוק חיבור אינטרנט ונסה שוב.")
+        throw IllegalStateException(
+            lastError?.let { friendlyConnectionError(it) }
+                ?: "לא הצלחנו לטעון שיעורים כרגע. נסה שוב."
+        )
     }
     return videos.distinctBy { it.id }
 }
