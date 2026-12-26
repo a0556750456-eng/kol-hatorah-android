@@ -857,7 +857,14 @@ private fun SettingsScreen(
                                     .mapNotNull { json.optJSONObject(it) }
                                     .firstOrNull { !it.optBoolean("draft") && !it.optBoolean("prerelease") }
                                 if (release == null) null
-                                else Pair(release.optString("tag_name"), release.optString("html_url"))
+                                else {
+                                    val assets = release.optJSONArray("assets") ?: JSONArray()
+                                    val apkUrl = (0 until assets.length())
+                                        .mapNotNull { assets.optJSONObject(it) }
+                                        .firstOrNull { it.optString("name").endsWith(".apk", true) }
+                                        ?.optString("browser_download_url").orEmpty()
+                                    Pair(release.optString("tag_name"), apkUrl.ifBlank { release.optString("html_url") })
+                                }
                             }
                         }
                         result.onSuccess { release ->
@@ -883,7 +890,7 @@ private fun SettingsScreen(
                     Text(if (checking) "בודק..." else "בדוק עדכון עכשיו")
                 }
                 OutlinedButton(onClick = { openYouTube(updateContext, releaseUrl) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("פתיחת גרסאות המאגר")
+                    Text("הורדת העדכון")
                 }
                 Text("הבדיקה מתבצעת אוטומטית בכניסה להגדרות. התקנת APK מחייבת אישור משתמש, והעדכון יפעל רק אם קובץ ההתקנה פורסם וחתום באותו מפתח של האפליקציה המותקנת.", color = Muted, fontSize = 11.sp)
             }
