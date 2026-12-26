@@ -85,6 +85,13 @@ private fun matchesRabbiName(title: String, channelName: String, rabbiName: Stri
     val haystack = " " + normalizeHebrew("$title $channelName") + " "
     return tokens.all { token -> haystack.contains(token) }
 }
+
+/** Lesson titles must be Hebrew, wherever the channel is based. */
+private fun hasHebrewTitle(title: String): Boolean {
+    val hebrew = title.count { it in '\u0590'..'\u05FF' }
+    val latin = title.count { it in 'a'..'z' || it in 'A'..'Z' }
+    return hebrew >= 3 && hebrew >= latin
+}
 private data class RabbiVideo(
     val id: String,
     val title: String,
@@ -786,7 +793,7 @@ private fun AddRabbiScreen(
             else Text("או חיפוש ערוץ שלם לאישור")
         }
         Surface(color = Panel, shape = RoundedCornerShape(16.dp)) {
-            Text("הכול חינמי ובלי מפתח. בהוספה לפי שם לא מאשרים ערוץ: האפליקציה מחפשת שיעורים ומסננת רק את אלה שכל שם הרב מופיע בכותרת או בערוץ שלהם. אישור ערוץ שלם עדיין דורש שם שמתחיל ב״הרב״ ומדינת ישראל במפורש.", color = Muted, modifier = Modifier.padding(14.dp), fontSize = 12.sp)
+            Text("הכול חינמי ובלי מפתח. בהוספה לפי שם לא מאשרים ערוץ: האפליקציה מחפשת שיעורים ומסננת רק את אלה שכל שם הרב מופיע בכותרת או בערוץ שלהם. אישור ערוץ שלם דורש שם עברי שמתחיל ב״הרב״, בלי קשר למדינת הערוץ.", color = Muted, modifier = Modifier.padding(14.dp), fontSize = 12.sp)
         }
         Text(message, color = Muted, fontSize = 12.sp)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -797,7 +804,7 @@ private fun AddRabbiScreen(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(rabbi.name, color = Cream, fontWeight = FontWeight.SemiBold)
-                        Text("ישראל · ערוץ עומד בתנאי הסף", color = Muted, fontSize = 11.sp)
+                        Text("ערוץ בעברית · עומד בתנאי הסף", color = Muted, fontSize = 11.sp)
                     }
                     Button(
                         onClick = { onApprove(rabbi); results = results.filterNot { it.channelId == rabbi.channelId } },
@@ -814,8 +821,8 @@ private fun AddRabbiScreen(
 /**
  * Free, no-key YouTube access through YouTube's public web pages.
  * No API key, account, server or paid service is required.
- * A channel is accepted only when its official title starts with "הרב"
- * and its official about page explicitly says the country is Israel.
+ * A channel is accepted when its official Hebrew title starts with "הרב",
+ * wherever the channel is based. Lesson titles must be Hebrew.
  */
 private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, String> {
     val typedQuery = query.trim()
@@ -845,7 +852,7 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
     val verified = candidates.mapNotNull { (_, channelId) -> verifyIsraeliRabbiChannel(channelId) }
         .distinctBy { it.channelId }
     return verified to if (verified.isEmpty()) {
-        "נמצאו ${candidates.size} ערוצים, אבל לא הוצגה עבורם מדינת ישראל באופן מפורש. לפי הסינון, לא אושרו תוצאות."
+        "נמצאו ${candidates.size} ערוצים, אבל שמם לא עמד בסינון העברית. לא אושרו תוצאות."
     } else {
         "נמצאו ${verified.size} ערוצים מאומתים מתוך ${candidates.size} שנבדקו. אפשר לאשר את הרבנים מהרשימה."
     }
@@ -855,13 +862,10 @@ private fun verifyIsraeliRabbiChannel(channelId: String): Rabbi? = runCatching {
     val page = readYouTubePage(URL("https://www.youtube.com/channel/$channelId/about?hl=en"))
     val officialTitle = extractYouTubeMetaContent(page, "og:title")
         ?.replace(" - YouTube", "")?.trim() ?: return@runCatching null
-    if (!officialTitle.startsWith("הרב")) return@runCatching null
-    val initialData = extractYtInitialData(page) ?: return@runCatching null
-    val isIsrael = collectYouTubeCountryValues(initialData).any { value ->
-        value.trim().uppercase() in setOf("IL", "ISRAEL", "ישראל")
-    }
-    if (!isIsrael) null
-    else Rabbi(officialTitle, channelId, "https://www.youtube.com/channel/$channelId", "IL")
+    if (!officialTitle.startsWith("הרב") || !hasHebrewTitle(officialTitle)) return@runCatching null
+    val initialData = extractYtInitialData(page)
+    val country = initialData?.let { collectYouTubeCountryValues(it).firstOrNull() }.orEmpty()
+    Rabbi(officialTitle, channelId, "https://www.youtube.com/channel/$channelId", country)
 }.getOrNull()
 
 private fun collectYouTubeChannelCandidates(root: JSONObject): List<Pair<String, String>> {
@@ -1058,7 +1062,7 @@ private fun collectYouTubeCountryValues(root: Any?): List<String> {
 private fun fetchApprovedRabbiVideos(rabbis: List<Rabbi>): List<RabbiVideo> {
     val approved = rabbis.filter { rabbi ->
         rabbi.isNameOnly ||
-            (rabbi.name.startsWith("הרב") && rabbi.countryCode == "IL" &&
+            (rabbi.name.startsWith("הרב") && hasHebrewTitle(rabbi.name) &&
                 rabbi.channelId.startsWith("UC") && rabbi.channelId.length > 10)
     }.distinctBy { it.channelId }.take(20)
     require(approved.isNotEmpty()) { "אין רבנים ברשימה לטעינה." }
@@ -1147,7 +1151,7 @@ private fun collectChannelVideos(root: JSONObject, channelName: String): List<Ra
                             ?.optJSONObject("title")
                     )
                     val duration = findDuration(lockup)
-                    if (id.isNotBlank() && title.isNotBlank() && duration > 0 &&
+                    if (id.isNotBlank() && title.isNotBlank() && duration > 0 && hasHebrewTitle(title) &&
                         (type.isBlank() || type.contains("VIDEO"))
                     ) {
                         found.putIfAbsent(
@@ -1161,7 +1165,7 @@ private fun collectChannelVideos(root: JSONObject, channelName: String): List<Ra
                     val id = video.optString("videoId")
                     val title = titleOf(video.optJSONObject("title"))
                     val duration = findDuration(video)
-                    if (id.isNotBlank() && title.isNotBlank() && duration > 0) {
+                    if (id.isNotBlank() && title.isNotBlank() && duration > 0 && hasHebrewTitle(title)) {
                         found.putIfAbsent(
                             id,
                             RabbiVideo(id, title, channelName, duration,
@@ -1209,7 +1213,7 @@ private fun collectSearchVideos(root: JSONObject, rabbiName: String): List<Rabbi
                             textOf(video.optJSONObject(key)).takeIf { it.isNotBlank() }
                         }.orEmpty()
                     val duration = parseDuration(textOf(video.optJSONObject("lengthText")))
-                    if (id.isNotBlank() && title.isNotBlank() && duration > 0 &&
+                    if (id.isNotBlank() && title.isNotBlank() && duration > 0 && hasHebrewTitle(title) &&
                         matchesRabbiName(title, channel, rabbiName)
                     ) {
                         found.putIfAbsent(
@@ -1315,7 +1319,7 @@ private fun SettingsScreen(
         item {
             SettingsSection("חיפוש ושיעורים", "חינמי, בלי מפתח ובלי חשבון") {
                 Text("הכול בתוך האפליקציה: רק שיעורים שמתאימים לשמות הרבנים שהוספת או מערוצים שאישרת, עם תמונות, לפי הסינונים. אין חיפוש פתוח ואין המלצות.", color = Muted, fontSize = 12.sp)
-                Text("אפשר להוסיף שם רב בלי ערוץ, למשל הרב דלויה, ויוצגו רק שיעורים שכל שם הרב מופיע בכותרת או בערוץ שלהם. אישור ערוץ שלם דורש שם שמתחיל ב״הרב״ ומדינת ישראל במפורש.", color = Gold, fontSize = 12.sp)
+                Text("אפשר להוסיף שם רב בלי ערוץ, למשל הרב דלויה, ויוצגו רק שיעורים שכל שם הרב מופיע בכותרת או בערוץ שלהם. אישור ערוץ שלם דורש שם עברי שמתחיל ב״הרב״, בלי קשר למדינת הערוץ.", color = Gold, fontSize = 12.sp)
                 Text("השיעורים מחולקים לפי אורך: קצרים עד 3 דקות, בינוניים 3–20 דקות, ומלאים מעל 20 דקות.", color = Muted, fontSize = 12.sp)
             }
         }
@@ -1491,7 +1495,7 @@ private fun loadRabbis(prefs: android.content.SharedPreferences): List<Rabbi> {
         (0 until array.length()).map { i ->
             val item = array.getJSONObject(i)
             Rabbi(item.optString("name"), item.optString("channelId"), item.optString("channelUrl"), item.optString("countryCode")).takeIf {
-                it.isNameOnly || (it.name.startsWith("הרב") && it.countryCode == "IL")
+                it.isNameOnly || (it.name.startsWith("הרב") && hasHebrewTitle(it.name))
             }
         }
     }.getOrDefault(emptyList()).filter { it != null }.map { it!! }
