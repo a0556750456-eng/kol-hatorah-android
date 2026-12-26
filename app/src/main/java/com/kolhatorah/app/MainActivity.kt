@@ -60,7 +60,31 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class Rabbi(val name: String, val channelId: String = "", val channelUrl: String = "", val countryCode: String = "")
+private data class Rabbi(val name: String, val channelId: String = "", val channelUrl: String = "", val countryCode: String = "") {
+    val isNameOnly: Boolean get() = channelId.startsWith("NAME:")
+}
+
+/** A rabbi added by name only, without approving any channel. */
+private fun nameOnlyRabbi(typedName: String): Rabbi {
+    val clean = typedName.trim().replace(Regex("\\s+"), " ")
+    val display = if (clean.startsWith("הרב")) clean else "הרב $clean"
+    return Rabbi(display, "NAME:" + normalizeHebrew(display), "", "NAME")
+}
+
+private fun normalizeHebrew(text: String): String = text
+    .replace(Regex("[\u0591-\u05C7]"), "")
+    .replace("׳", "'").replace("״", "\"")
+    .replace(Regex("[^\\p{L}\\p{N} ]"), " ")
+    .replace(Regex("\\s+"), " ").trim().lowercase()
+
+/** True only when every part of the rabbi's name appears in the title or channel. */
+private fun matchesRabbiName(title: String, channelName: String, rabbiName: String): Boolean {
+    val tokens = normalizeHebrew(rabbiName).split(" ")
+        .filter { it.length >= 2 && it != "הרב" && it != "רב" }
+    if (tokens.isEmpty()) return false
+    val haystack = " " + normalizeHebrew("$title $channelName") + " "
+    return tokens.all { token -> haystack.contains(token) }
+}
 private data class RabbiVideo(
     val id: String,
     val title: String,
@@ -148,7 +172,7 @@ private fun KolHaravApp() {
                             audioQuality, { audioQuality = it; prefs.edit().putString("audio_quality", it).apply() },
                             playbackMode, { playbackMode = it; prefs.edit().putString("playback_mode", it).apply() },
                             approved, onAddRabbi = { selectedTab = Tab.ADD }, volumePercent = volumePercent, onVolumeChange = { volumePercent = it; prefs.edit().putInt("volume_percent", it).apply() }, onRemove = { rabbi ->
-                                approved = approved.filterNot { it.name == rabbi.name }
+                                approved = approved.filterNot { it.channelId == rabbi.channelId }
                                 favorites = favorites - rabbi.channelId - rabbi.name
                                 saveRabbis(prefs, approved)
                                 prefs.edit().putStringSet("favorites", favorites).apply()
@@ -176,13 +200,12 @@ private fun HomeScreen(
     val scope = rememberCoroutineScope()
 
     fun load() {
-        val channelIds = rabbis.map { it.channelId }.filter { it.startsWith("UC") }.distinct()
-        if (channelIds.isEmpty()) {
-            status = "עדיין אין רבנים מאושרים. הוסף ואשר רבנים תחילה, ורק השיעורים שלהם יופיעו כאן."
+        if (rabbis.isEmpty()) {
+            status = "עדיין אין רבנים ברשימה. הוסף שם רב, ורק שיעורים שמתאימים לשם שלו יופיעו כאן."
             return
         }
         loading = true
-        status = "טוען שיעורים מהערוצים שאישרת..."
+        status = "טוען שיעורים לפי שמות הרבנים והערוצים שאישרת..."
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { fetchApprovedRabbiVideos(rabbis) }
@@ -190,8 +213,8 @@ private fun HomeScreen(
             result.fold(
                 onSuccess = { all ->
                     allVideos = all
-                    status = if (all.isEmpty()) "לא נמצאו כרגע שיעורים מהערוצים שאישרת."
-                        else "נמצאו ${all.size} שיעורים מהערוצים המאושרים בלבד."
+                    status = if (all.isEmpty()) "לא נמצאו כרגע שיעורים שמתאימים לשמות הרבנים ברשימה."
+                        else "נמצאו ${all.size} שיעורים שמתאימים לשמות הרבנים או לערוצים שאישרת בלבד."
                 },
                 onFailure = { status = "טעינת השיעורים נכשלה: ${it.message ?: "שגיאת חיבור"}" }
             )
@@ -252,7 +275,7 @@ private fun HomeScreen(
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
             if (status.isNotBlank()) Text(status, color = Muted, fontSize = 12.sp)
             if (!loading && videos.isEmpty() && allVideos.isNotEmpty()) {
-                Text("אין שיעורים בקטגוריה הזו מהערוצים שאישרת.", color = Muted, fontSize = 12.sp)
+                Text("אין שיעורים בקטגוריה הזו לשמות הרבנים ברשימה.", color = Muted, fontSize = 12.sp)
             }
         }
         items(videos, key = { it.id }) { video ->
@@ -265,7 +288,7 @@ private fun HomeScreen(
             }
             if (rabbis.isEmpty()) {
                 EmptyState(Icons.Default.PersonSearch, "עדיין לא הוספת רבנים",
-                    "חפש רב, אמת את הערוץ ואשר אותו. רק הערוצים שאישרת ישמשו להצגת שיעורים.", null, {})
+                    "הוסף שם רב, למשל הרב דלויה. יוצגו רק שיעורים ששם הרב מופיע בהם, בלי צורך בערוץ.", null, {})
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     rabbis.forEach { rabbi ->
@@ -281,7 +304,7 @@ private fun HomeScreen(
                                     tint = Gold
                                 )
                             }
-                            Text("מאושר", color = Muted, fontSize = 11.sp)
+                            Text(if (rabbi.isNameOnly) "לפי שם" else "ערוץ מאושר", color = Muted, fontSize = 11.sp)
                         }
                     }
                 }
@@ -625,7 +648,7 @@ private fun AddRabbiScreen(
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Rabbi>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("רק ערוצים ששמם מתחיל בדיוק ב״הרב״ ושמדינת הערוץ שלהם מוגדרת ישראל (IL) יוצגו.") }
+    var message by remember { mutableStateOf("אפשר להוסיף שם רב בלבד, בלי ערוץ. יוצגו רק שיעורים ששם הרב מופיע בכותרת או בערוץ שלהם.") }
     val scope = rememberCoroutineScope()
 
     Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -633,14 +656,33 @@ private fun AddRabbiScreen(
             IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, null, tint = Gold) }
             Text("ניהול רבנים", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         }
-        Text("הסינון קבוע ואינו ניתן לביטול: שם הערוץ חייב להתחיל ב״הרב״ ומדינת הערוץ חייבת להיות ישראל.", color = Muted, fontSize = 13.sp)
+        Text("הוספה לפי שם: רושמים שם רב, למשל דלויה או הרב דלויה, ורק שיעורים שמתאימים לשם יופיעו. אפשר גם לאשר ערוץ שלם בנפרד.", color = Muted, fontSize = 13.sp)
         OutlinedTextField(
             value = query, onValueChange = { query = it }, modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("לדוגמה: יגאל כהן או הרב יגאל כהן") },
+            placeholder = { Text("שם רב, לדוגמה: דלויה או הרב יגאל כהן") },
             leadingIcon = { Icon(Icons.Default.Search, null) },
             singleLine = true, shape = RoundedCornerShape(16.dp)
         )
         Button(
+            onClick = {
+                val rabbi = nameOnlyRabbi(query)
+                if (approved.any { it.channelId == rabbi.channelId }) {
+                    message = "${rabbi.name} כבר ברשימה לפי שם."
+                } else {
+                    onApprove(rabbi)
+                    message = "${rabbi.name} נוסף לפי שם. במסך הראשי יופיעו רק שיעורים שמתאימים לשם שלו."
+                    query = ""
+                }
+            },
+            enabled = query.trim().length >= 2 && !searching,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
+        ) {
+            Icon(Icons.Default.PersonAdd, null)
+            Spacer(Modifier.width(8.dp))
+            Text("הוספת שם רב")
+        }
+        OutlinedButton(
             onClick = {
                 searching = true
                 results = emptyList()
@@ -663,10 +705,10 @@ private fun AddRabbiScreen(
             colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
         ) {
             if (searching) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-            else Text("חיפוש ערוצים מאושרים בלבד")
+            else Text("או חיפוש ערוץ שלם לאישור")
         }
         Surface(color = Panel, shape = RoundedCornerShape(16.dp)) {
-            Text("החיפוש חינמי ואוטומטי, בלי מפתח ובלי חשבון. רק ערוץ ששמו מתחיל ב״הרב״ ומדינתו מופיעה במפורש כישראל יאושר.", color = Muted, modifier = Modifier.padding(14.dp), fontSize = 12.sp)
+            Text("הכול חינמי ובלי מפתח. בהוספה לפי שם לא מאשרים ערוץ: האפליקציה מחפשת שיעורים ומסננת רק את אלה שכל שם הרב מופיע בכותרת או בערוץ שלהם. אישור ערוץ שלם עדיין דורש שם שמתחיל ב״הרב״ ומדינת ישראל במפורש.", color = Muted, modifier = Modifier.padding(14.dp), fontSize = 12.sp)
         }
         Text(message, color = Muted, fontSize = 12.sp)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -895,22 +937,34 @@ private fun collectYouTubeCountryValues(root: Any?): List<String> {
  * short / medium / full categories work without an API key.
  */
 private fun fetchApprovedRabbiVideos(rabbis: List<Rabbi>): List<RabbiVideo> {
-    val approved = rabbis.filter {
-        it.name.startsWith("הרב") && it.countryCode == "IL" &&
-            it.channelId.startsWith("UC") && it.channelId.length > 10
+    val approved = rabbis.filter { rabbi ->
+        rabbi.isNameOnly ||
+            (rabbi.name.startsWith("הרב") && rabbi.countryCode == "IL" &&
+                rabbi.channelId.startsWith("UC") && rabbi.channelId.length > 10)
     }.distinctBy { it.channelId }.take(20)
-    require(approved.isNotEmpty()) { "אין ערוצים מאושרים לטעינה." }
+    require(approved.isNotEmpty()) { "אין רבנים ברשימה לטעינה." }
 
     val videos = mutableListOf<RabbiVideo>()
     var failures = 0
     approved.forEach { rabbi ->
         val result = runCatching {
-            val page = readYouTubePage(
-                URL("https://www.youtube.com/channel/${rabbi.channelId}/videos?hl=he&gl=IL")
-            )
-            val initialData = extractYtInitialData(page)
-                ?: throw IllegalStateException("לא התקבלו נתוני סרטונים")
-            collectChannelVideos(initialData, rabbi.name)
+            if (rabbi.isNameOnly) {
+                // Name-only rabbi: search lessons and keep only exact name matches.
+                val query = java.net.URLEncoder.encode("\"${rabbi.name}\" שיעור", "UTF-8")
+                val page = readYouTubePage(
+                    URL("https://www.youtube.com/results?search_query=$query&hl=he&gl=IL")
+                )
+                val initialData = extractYtInitialData(page)
+                    ?: throw IllegalStateException("לא התקבלו נתוני סרטונים")
+                collectSearchVideos(initialData, rabbi.name)
+            } else {
+                val page = readYouTubePage(
+                    URL("https://www.youtube.com/channel/${rabbi.channelId}/videos?hl=he&gl=IL")
+                )
+                val initialData = extractYtInitialData(page)
+                    ?: throw IllegalStateException("לא התקבלו נתוני סרטונים")
+                collectChannelVideos(initialData, rabbi.name)
+            }
         }
         result.onSuccess { videos += it }.onFailure { failures++ }
     }
@@ -988,6 +1042,56 @@ private fun collectChannelVideos(root: JSONObject, channelName: String): List<Ra
                         found.putIfAbsent(
                             id,
                             RabbiVideo(id, title, channelName, duration,
+                                "https://i.ytimg.com/vi/$id/hqdefault.jpg")
+                        )
+                    }
+                }
+                val keys = value.keys()
+                while (keys.hasNext()) walk(value.opt(keys.next()))
+            }
+            is JSONArray -> for (i in 0 until value.length()) walk(value.opt(i))
+        }
+    }
+    walk(root)
+    return found.values.toList()
+}
+
+/** Search results filtered strictly to lessons whose title/channel match the rabbi name. */
+private fun collectSearchVideos(root: JSONObject, rabbiName: String): List<RabbiVideo> {
+    val found = linkedMapOf<String, RabbiVideo>()
+    fun parseDuration(text: String): Int {
+        val parts = text.trim().split(":").mapNotNull { it.toIntOrNull() }
+        return when (parts.size) {
+            2 -> parts[0] * 60 + parts[1]
+            3 -> parts[0] * 3600 + parts[1] * 60 + parts[2]
+            else -> 0
+        }
+    }
+    fun textOf(value: JSONObject?): String {
+        if (value == null) return ""
+        value.optString("content").takeIf { it.isNotBlank() }?.let { return it.trim() }
+        value.optString("simpleText").takeIf { it.isNotBlank() }?.let { return it.trim() }
+        val runs = value.optJSONArray("runs") ?: return ""
+        return (0 until runs.length()).mapNotNull { runs.optJSONObject(it)?.optString("text") }
+            .joinToString("").trim()
+    }
+    fun walk(value: Any?) {
+        when (value) {
+            is JSONObject -> {
+                value.optJSONObject("videoRenderer")?.let { video ->
+                    val id = video.optString("videoId")
+                    val title = textOf(video.optJSONObject("title"))
+                    val channel = listOf("ownerText", "longBylineText", "shortBylineText")
+                        .firstNotNullOfOrNull { key ->
+                            textOf(video.optJSONObject(key)).takeIf { it.isNotBlank() }
+                        }.orEmpty()
+                    val duration = parseDuration(textOf(video.optJSONObject("lengthText")))
+                    if (id.isNotBlank() && title.isNotBlank() && duration > 0 &&
+                        matchesRabbiName(title, channel, rabbiName)
+                    ) {
+                        found.putIfAbsent(
+                            id,
+                            RabbiVideo(id, title, channel.ifBlank { rabbiName }, duration,
                                 "https://i.ytimg.com/vi/$id/hqdefault.jpg")
                         )
                     }
@@ -1087,8 +1191,8 @@ private fun SettingsScreen(
         }
         item {
             SettingsSection("חיפוש ושיעורים", "חינמי, בלי מפתח ובלי חשבון") {
-                Text("הכול בתוך האפליקציה: רק שיעורים מערוצים שאישרת, עם תמונות, לפי הסינונים. אין חיפוש פתוח ואין המלצות.", color = Muted, fontSize = 12.sp)
-                Text("הסינון קבוע: שם הערוץ חייב להתחיל ב״הרב״, מדינת הערוץ חייבת להיות ישראל במפורש, ויוצגו רק שיעורים מערוצים שאישרת.", color = Gold, fontSize = 12.sp)
+                Text("הכול בתוך האפליקציה: רק שיעורים שמתאימים לשמות הרבנים שהוספת או מערוצים שאישרת, עם תמונות, לפי הסינונים. אין חיפוש פתוח ואין המלצות.", color = Muted, fontSize = 12.sp)
+                Text("אפשר להוסיף שם רב בלי ערוץ, למשל הרב דלויה, ויוצגו רק שיעורים שכל שם הרב מופיע בכותרת או בערוץ שלהם. אישור ערוץ שלם דורש שם שמתחיל ב״הרב״ ומדינת ישראל במפורש.", color = Gold, fontSize = 12.sp)
                 Text("השיעורים מחולקים לפי אורך: קצרים עד 3 דקות, בינוניים 3–20 דקות, ומלאים מעל 20 דקות.", color = Muted, fontSize = 12.sp)
             }
         }
@@ -1117,7 +1221,7 @@ private fun SettingsScreen(
             }
         }
         item {
-            SettingsSection("ניהול רבנים וערוצים", "${rabbis.size} ערוצים מאושרים") {
+            SettingsSection("ניהול רבנים", "${rabbis.size} רבנים ברשימה") {
                 Button(onClick = onAddRabbi, colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink), modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.PersonAdd, null)
                     Spacer(Modifier.width(8.dp))
@@ -1126,7 +1230,10 @@ private fun SettingsScreen(
                 if (rabbis.isEmpty()) Text("עדיין אין רבנים ברשימה.", color = Muted)
                 rabbis.forEach { rabbi ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(rabbi.name, color = Cream, modifier = Modifier.weight(1f))
+                        Column(Modifier.weight(1f)) {
+                            Text(rabbi.name, color = Cream)
+                            Text(if (rabbi.isNameOnly) "לפי שם בלבד" else "ערוץ מאושר", color = Muted, fontSize = 11.sp)
+                        }
                         TextButton(onClick = { onRemove(rabbi) }) { Text("הסר", color = Color(0xFFE58D83)) }
                     }
                 }
@@ -1260,7 +1367,9 @@ private fun loadRabbis(prefs: android.content.SharedPreferences): List<Rabbi> {
         val array = JSONArray(json)
         (0 until array.length()).map { i ->
             val item = array.getJSONObject(i)
-            Rabbi(item.optString("name"), item.optString("channelId"), item.optString("channelUrl"), item.optString("countryCode")).takeIf { it.name.startsWith("הרב") && it.countryCode == "IL" }
+            Rabbi(item.optString("name"), item.optString("channelId"), item.optString("channelUrl"), item.optString("countryCode")).takeIf {
+                it.isNameOnly || (it.name.startsWith("הרב") && it.countryCode == "IL")
+            }
         }
     }.getOrDefault(emptyList()).filter { it != null }.map { it!! }
 }
