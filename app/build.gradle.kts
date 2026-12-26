@@ -12,8 +12,8 @@ android {
         applicationId = "com.kolhatorah.app"
         minSdk = 23
         targetSdk = 35
-        versionCode = 17
-        versionName = "2.0.15"
+        versionCode = 18
+        versionName = "2.0.16"
     }
 
     signingConfigs {
@@ -58,5 +58,9 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.8.5")
     implementation("androidx.datastore:datastore-preferences:1.1.1")
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-datasource:1.5.1")
+    implementation("androidx.media3:media3-database:1.5.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

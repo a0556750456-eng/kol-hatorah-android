@@ -42,8 +42,6 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.viewinterop.AndroidView
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
-import android.media.MediaPlayer
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.ui.text.font.FontWeight
@@ -51,6 +49,23 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONArray
+import androidx.media3.common.AudioAttributes as Media3AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheKeyFactory
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import java.io.File
 import org.json.JSONObject
 
 private val Ink = Color(0xFF0B1018)
@@ -192,7 +207,7 @@ private enum class Tab(val label: String) {
 
 /**
  * One playback session shared by the full player and the inline mini player.
- * Moving between them only moves the video surface; the MediaPlayer itself
+ * Moving between them only moves the video surface; the player itself
  * is never stopped, so going back to the list keeps the lesson playing in
  * its place in the list.
  */
@@ -201,6 +216,26 @@ private data class StreamCandidate(
     val userAgent: String
 )
 
+/**
+ * Disk cache for lesson media. ExoPlayer downloads far ahead into this
+ * cache while playing, so weak reception can recover from already
+ * downloaded media instead of stopping after a second. One instance per
+ * process, as SimpleCache locks its directory.
+ */
+@OptIn(UnstableApi::class)
+private object LessonMediaCache {
+    @Volatile private var cache: SimpleCache? = null
+
+    fun get(context: Context): SimpleCache = cache ?: synchronized(this) {
+        cache ?: SimpleCache(
+            File(context.cacheDir, "lesson-media-cache"),
+            LeastRecentlyUsedCacheEvictor(512L * 1024L * 1024L),
+            StandaloneDatabaseProvider(context)
+        ).also { cache = it }
+    }
+}
+
+@OptIn(UnstableApi::class)
 private class LessonPlaybackController {
     var video by mutableStateOf<RabbiVideo?>(null)
     var playlist by mutableStateOf<List<RabbiVideo>>(emptyList())
@@ -211,6 +246,8 @@ private class LessonPlaybackController {
     var loading by mutableStateOf(false)
     var positionMs by mutableIntStateOf(0)
     var durationMs by mutableIntStateOf(0)
+    var bufferedPositionMs by mutableIntStateOf(0)
+    var bufferTargetMs by mutableIntStateOf(0)
     var audioOnly by mutableStateOf(false)
     var chosenQuality by mutableStateOf("אוטומטית")
 
@@ -219,7 +256,7 @@ private class LessonPlaybackController {
     private var candidateIndex = 0
     private var currentVolumePercent = 100
     private var resumeAfterPrepareMs = 0
-    private var mediaPlayer: MediaPlayer? = null
+    private var exoPlayer: ExoPlayer? = null
     private var surface: Surface? = null
     private var surfaceTexture: SurfaceTexture? = null
     private var loadGeneration = 0
@@ -234,12 +271,12 @@ private class LessonPlaybackController {
         surface?.release()
         surfaceTexture = texture
         surface = Surface(texture)
-        runCatching { mediaPlayer?.setSurface(surface) }
+        runCatching { exoPlayer?.setVideoSurface(surface) }
     }
 
     fun detachTexture(texture: SurfaceTexture) {
         if (surfaceTexture !== texture) return
-        runCatching { mediaPlayer?.setSurface(null) }
+        runCatching { exoPlayer?.setVideoSurface(null) }
         surface?.release()
         surface = null
         surfaceTexture = null
@@ -277,7 +314,7 @@ private class LessonPlaybackController {
 
     fun reload(scope: CoroutineScope, volumePercent: Int) {
         val resume = if (prepared) {
-            runCatching { mediaPlayer?.currentPosition }.getOrNull() ?: positionMs
+            runCatching { exoPlayer?.currentPosition?.toInt() }.getOrNull() ?: positionMs
         } else positionMs
         load(scope, volumePercent, resumeMs = resume)
     }
@@ -297,7 +334,10 @@ private class LessonPlaybackController {
         candidateAttempts = 0
         positionMs = resumeMs
         durationMs = 0
-        runCatching { mediaPlayer?.stop() }
+        bufferedPositionMs = resumeMs
+        bufferTargetMs = bufferForPlaybackMs()
+        runCatching { exoPlayer?.stop() }
+        runCatching { exoPlayer?.clearMediaItems() }
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { fetchDirectStreamCandidates(current.id, chosenQuality, audioOnly) }
@@ -317,6 +357,40 @@ private class LessonPlaybackController {
         }
     }
 
+    /**
+     * How much media must be downloaded ahead before playback starts.
+     * Weak reception used to play one second and stop because the old
+     * MediaPlayer started almost immediately and had no controllable
+     * buffer. Low quality and audio are light, so they can afford to
+     * wait for a much larger cushion.
+     */
+    private fun bufferForPlaybackMs(): Int = when {
+        audioOnly || chosenQuality == "נמוכה" -> 45_000
+        chosenQuality == "גבוהה" -> 20_000
+        else -> 30_000
+    }
+
+    private fun buildLoadControl(): DefaultLoadControl {
+        val (minBufferMs, maxBufferMs, afterRebufferMs) = when {
+            audioOnly || chosenQuality == "נמוכה" -> Triple(180_000, 1_800_000, 90_000)
+            chosenQuality == "גבוהה" -> Triple(90_000, 900_000, 45_000)
+            else -> Triple(120_000, 1_200_000, 60_000)
+        }
+        return DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                minBufferMs,
+                maxBufferMs,
+                bufferForPlaybackMs(),
+                afterRebufferMs
+            )
+            // Download as far ahead as the time window allows, into the
+            // disk cache, instead of stopping at a small byte target.
+            .setTargetBufferBytes(256 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBackBuffer(60_000, true)
+            .build()
+    }
+
     private fun prepareCandidate(index: Int, attempt: Int = 0) {
         candidateAttempts = attempt
         prepared = false
@@ -325,100 +399,154 @@ private class LessonPlaybackController {
         if (candidate == null) {
             loading = false
             playing = false
-            error = "הפעלת השיעור נכשלה. נסה שוב, או בחר איכות רגילה."
+            error = "הפעלת השיעור נכשלה. נסה שוב, או בחר איכות נמוכה או אודיו."
+            return
+        }
+        val context = appContext
+        if (context == null) {
+            loading = false
+            playing = false
+            error = "הפעלת השיעור נכשלה. נסה שוב."
             return
         }
         candidateIndex = index
         streamUrl = candidate.url
         loading = true
         error = ""
-        val context = appContext
+        bufferTargetMs = bufferForPlaybackMs()
+        bufferedPositionMs = resumeAfterPrepareMs
         runCatching {
-            val player = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
-            player.reset()
+            // A fresh player per candidate/quality so the load-control
+            // cushion always matches the chosen quality and mode.
+            exoPlayer?.release()
+            val player = ExoPlayer.Builder(context)
+                .setLoadControl(buildLoadControl())
+                .build()
+            exoPlayer = player
             player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .build()
-            )
-            // YouTube's direct media hosts reject many requests that arrive
-            // without the same identity headers used to obtain the URL.
-            // MediaPlayer used to receive the bare URL only, which surfaced
-            // on the phone as a generic playback failure.
-            val headers = mapOf(
-                "User-Agent" to candidate.userAgent,
-                "Referer" to "https://www.youtube.com/",
-                "Origin" to "https://www.youtube.com",
-                "Accept-Language" to "he-IL,he;q=0.9,en;q=0.8"
-            )
-            if (context != null) {
-                player.setDataSource(context, Uri.parse(candidate.url), headers)
-            } else {
-                player.setDataSource(candidate.url)
-            }
-            player.setSurface(surface)
-            player.setOnPreparedListener { preparedPlayer ->
-                prepared = true
-                loading = false
-                durationMs = preparedPlayer.duration.coerceAtLeast(0)
-                applyVolume(preparedPlayer, currentVolumePercent)
-                if (resumeAfterPrepareMs > 0) {
-                    if (android.os.Build.VERSION.SDK_INT >= 26) {
-                        preparedPlayer.seekTo(resumeAfterPrepareMs.toLong(), MediaPlayer.SEEK_CLOSEST)
-                    } else {
-                        preparedPlayer.seekTo(resumeAfterPrepareMs)
-                    }
-                }
-                preparedPlayer.start()
-                playing = true
-            }
-            player.setOnCompletionListener { playing = false }
-            player.setOnInfoListener { _, what, _ ->
-                when (what) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> loading = true
-                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> if (prepared) loading = false
-                }
+                Media3AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build(),
                 true
+            )
+            applyVolume(player, currentVolumePercent)
+            player.setVideoSurface(surface)
+
+            // YouTube's direct media hosts reject many requests that
+            // arrive without the same identity headers used to obtain
+            // the URL, so the data source sends them on every range
+            // request while downloading ahead.
+            val httpFactory = DefaultHttpDataSource.Factory()
+                .setUserAgent(candidate.userAgent)
+                .setDefaultRequestProperties(
+                    mapOf(
+                        "Referer" to "https://www.youtube.com/",
+                        "Origin" to "https://www.youtube.com",
+                        "Accept-Language" to "he-IL,he;q=0.9,en;q=0.8"
+                    )
+                )
+                .setConnectTimeoutMs(15_000)
+                .setReadTimeoutMs(30_000)
+                .setAllowCrossProtocolRedirects(true)
+            val lessonId = video?.id.orEmpty()
+            val itag = Uri.parse(candidate.url).getQueryParameter("itag") ?: index.toString()
+            val cacheKey = "$lessonId|${if (audioOnly) "audio" else "video"}|$chosenQuality|$itag"
+            val cacheFactory = CacheDataSource.Factory()
+                .setCache(LessonMediaCache.get(context))
+                .setUpstreamDataSourceFactory(httpFactory)
+                .setCacheKeyFactory(CacheKeyFactory { dataSpec ->
+                    // Progressive media is one file, so a stable key
+                    // reuses downloaded ranges even when the signed URL
+                    // changes. HLS has many segment URIs, so each one
+                    // keeps its own key under the same lesson.
+                    if (dataSpec.uri.toString().contains(".m3u8", ignoreCase = true) ||
+                        dataSpec.uri.toString().contains(".ts", ignoreCase = true) ||
+                        dataSpec.uri.toString().contains("manifest", ignoreCase = true)
+                    ) "$cacheKey|${dataSpec.uri}" else cacheKey
+                })
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            val mediaItem = MediaItem.fromUri(candidate.url)
+            val mediaSource = if (
+                candidate.url.contains(".m3u8", ignoreCase = true) ||
+                candidate.url.contains("manifest", ignoreCase = true)
+            ) {
+                HlsMediaSource.Factory(cacheFactory).createMediaSource(mediaItem)
+            } else {
+                ProgressiveMediaSource.Factory(cacheFactory).createMediaSource(mediaItem)
             }
-            player.setOnErrorListener { _, what, extra ->
-                // -38/0 is Android's undocumented invalid-state error, not a
-                // reception code. It commonly fires when a surface is
-                // detached or a getter is called while preparing. If the
-                // lesson already prepared, ignore it instead of killing
-                // playback; before prepare, retry the same stream patiently
-                // (weak reception) before moving to the next candidate.
-                if (what == -38 && prepared) {
-                    true
-                } else if (candidateAttempts < 2) {
-                    val delayMs = if (candidateAttempts == 0) 3000L else 7000L
-                    loading = true
-                    error = ""
-                    val retryGeneration = loadGeneration
-                    val retryIndex = candidateIndex
-                    val retryAttempt = candidateAttempts + 1
-                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                        if (!prepared && loading && retryGeneration == loadGeneration && retryIndex == candidateIndex) {
-                            prepareCandidate(retryIndex, retryAttempt)
+
+            player.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    when (playbackState) {
+                        Player.STATE_BUFFERING -> loading = true
+                        Player.STATE_READY -> {
+                            prepared = true
+                            loading = false
+                            if (player.duration > 0) durationMs = player.duration.toInt()
+                            bufferedPositionMs = player.bufferedPosition.toInt().coerceAtLeast(0)
                         }
-                    }, delayMs)
-                    true
-                } else if (candidateIndex + 1 < candidates.size) {
-                    prepareCandidate(candidateIndex + 1)
-                    true
-                } else {
-                    loading = false
-                    playing = false
-                    prepared = false
-                    error = if (what == -38) {
-                        "ההפעלה לא התחילה, כנראה בגלל קליטה חלשה או חסימה זמנית. נסה שוב, או בחר איכות נמוכה או אודיו."
-                    } else {
-                        "הפעלת השיעור נכשלה (קוד $what/$extra). נסה שוב, או בחר איכות נמוכה או אודיו."
+                        Player.STATE_ENDED -> {
+                            playing = false
+                            loading = false
+                        }
+                        Player.STATE_IDLE -> Unit
                     }
-                    true
                 }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    playing = isPlaying
+                    if (isPlaying) {
+                        prepared = true
+                        loading = false
+                    }
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    // Resume from where it stopped, not from the start,
+                    // and keep whatever is already in the disk cache.
+                    resumeAfterPrepareMs = runCatching { player.currentPosition.toInt() }
+                        .getOrNull()?.coerceAtLeast(0) ?: positionMs
+                    prepared = false
+                    playing = false
+                    if (candidateAttempts < 2) {
+                        // Weak reception: keep the same stream and try
+                        // again patiently. Anything already downloaded
+                        // stays in the disk cache for the retry.
+                        val delayMs = if (candidateAttempts == 0) 3000L else 7000L
+                        loading = true
+                        this@LessonPlaybackController.error = ""
+                        val retryGeneration = loadGeneration
+                        val retryIndex = candidateIndex
+                        val retryAttempt = candidateAttempts + 1
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            if (loading && retryGeneration == loadGeneration && retryIndex == candidateIndex) {
+                                prepareCandidate(retryIndex, retryAttempt)
+                            }
+                        }, delayMs)
+                    } else if (candidateIndex + 1 < candidates.size) {
+                        prepareCandidate(candidateIndex + 1)
+                    } else {
+                        loading = false
+                        playing = false
+                        prepared = false
+                        this@LessonPlaybackController.error =
+                            "ההפעלה לא התחילה, כנראה בגלל קליטה חלשה או חסימה זמנית. נסה שוב, או בחר איכות נמוכה או אודיו."
+                    }
+                }
+            })
+
+            player.setMediaSource(mediaSource)
+            if (resumeAfterPrepareMs > 0) {
+                player.seekTo(resumeAfterPrepareMs.toLong())
             }
-            player.prepareAsync()
+            // playWhenReady stays true while ExoPlayer first downloads
+            // the required cushion; it starts by itself only once
+            // bufferForPlaybackMs of media is already on the phone,
+            // and keeps downloading ahead in the background up to
+            // maxBufferMs while the lesson plays.
+            player.playWhenReady = true
+            player.prepare()
         }.onFailure {
             prepared = false
             if (candidateIndex + 1 < candidates.size) {
@@ -426,52 +554,57 @@ private class LessonPlaybackController {
             } else {
                 loading = false
                 playing = false
-                error = "הפעלת השיעור נכשלה. נסה שוב, או בחר איכות רגילה."
+                error = "הפעלת השיעור נכשלה. נסה שוב, או בחר איכות נמוכה או אודיו."
             }
         }
     }
 
     fun toggle() {
-        if (!prepared) return
-        val player = mediaPlayer ?: return
+        val player = exoPlayer ?: return
         runCatching {
-            if (player.isPlaying) {
+            if (player.isPlaying || player.playWhenReady) {
                 player.pause()
                 playing = false
             } else {
-                player.start()
-                playing = true
+                player.play()
+                playing = prepared
+                loading = !prepared
             }
         }
     }
 
     fun seekTo(targetMs: Int) {
         val target = targetMs.coerceAtLeast(0)
-        if (prepared) runCatching { mediaPlayer?.seekTo(target) }
+        runCatching { exoPlayer?.seekTo(target.toLong()) }
         positionMs = target
     }
 
     fun seekBy(deltaMs: Int) {
         val current = if (prepared) {
-            runCatching { mediaPlayer?.currentPosition }.getOrNull() ?: positionMs
+            runCatching { exoPlayer?.currentPosition?.toInt() }.getOrNull() ?: positionMs
         } else positionMs
         seekTo(current + deltaMs)
     }
 
     fun refreshPosition() {
-        if (!prepared) return
-        val player = mediaPlayer ?: return
+        val player = exoPlayer ?: return
         runCatching {
-            positionMs = player.currentPosition
-            if (player.duration > 0) durationMs = player.duration
+            positionMs = player.currentPosition.toInt().coerceAtLeast(0)
+            bufferedPositionMs = player.bufferedPosition.toInt().coerceAtLeast(0)
+            if (player.duration > 0) durationMs = player.duration.toInt()
             playing = player.isPlaying
+            if (player.playbackState == Player.STATE_BUFFERING) loading = true
+            if (player.playbackState == Player.STATE_READY) {
+                prepared = true
+                loading = false
+            }
         }
     }
 
     fun stopAndClear() {
         loadGeneration++
-        runCatching { mediaPlayer?.stop() }
-        runCatching { mediaPlayer?.reset() }
+        runCatching { exoPlayer?.stop() }
+        runCatching { exoPlayer?.clearMediaItems() }
         video = null
         candidates = emptyList()
         candidateIndex = 0
@@ -484,12 +617,14 @@ private class LessonPlaybackController {
         prepared = false
         positionMs = 0
         durationMs = 0
+        bufferedPositionMs = 0
+        bufferTargetMs = 0
     }
 
     fun release() {
         loadGeneration++
-        runCatching { mediaPlayer?.release() }
-        mediaPlayer = null
+        runCatching { exoPlayer?.release() }
+        exoPlayer = null
         surface?.release()
         surface = null
         surfaceTexture = null
@@ -837,6 +972,18 @@ private fun VideoCard(
                 color = Muted, fontSize = 12.sp
             )
             if (isCurrent) {
+                if (playback.loading && playback.bufferTargetMs > 0) {
+                    val bufferedSeconds = ((playback.bufferedPositionMs - playback.positionMs).coerceAtLeast(0) / 1000)
+                    Text(
+                        "טוען קדימה… נטענו $bufferedSeconds שניות, מתחיל אחרי ${playback.bufferTargetMs / 1000} שניות",
+                        color = Gold, fontSize = 12.sp
+                    )
+                } else if (playback.bufferedPositionMs > playback.positionMs) {
+                    Text(
+                        "נטען קדימה עד ${formatPlaybackTime(playback.bufferedPositionMs)}",
+                        color = Muted, fontSize = 12.sp
+                    )
+                }
                 if (playback.error.isNotBlank()) {
                     Text(playback.error, color = Color(0xFFE58D83), fontSize = 12.sp)
                 }
@@ -981,6 +1128,18 @@ private fun InAppPlayerScreen(
                 else "${video.channelName} · ${video.publishedLabel}",
                 color = Muted, fontSize = 14.sp
             )
+            if (playback.loading && playback.bufferTargetMs > 0) {
+                val bufferedSeconds = ((playback.bufferedPositionMs - playback.positionMs).coerceAtLeast(0) / 1000)
+                Text(
+                    "טוען קדימה כדי שלא ייעצר בקליטה חלשה… נטענו $bufferedSeconds שניות, מתחיל אחרי ${playback.bufferTargetMs / 1000} שניות",
+                    color = Gold, fontSize = 14.sp
+                )
+            } else if (playback.bufferedPositionMs > playback.positionMs) {
+                Text(
+                    "נטען קדימה עד ${formatPlaybackTime(playback.bufferedPositionMs)} וממשיך להוריד ברקע",
+                    color = Muted, fontSize = 13.sp
+                )
+            }
             if (playback.error.isNotBlank()) {
                 Text(playback.error, color = Color(0xFFE58D83), fontSize = 14.sp)
                 Button(
@@ -1156,9 +1315,12 @@ private fun formatPlaybackTime(ms: Int): String {
  * happens entirely in the app's own player. No YouTube page, search,
  * recommendations or embedded YouTube interface is ever shown.
  */
-private fun applyVolume(player: android.media.MediaPlayer, volumePercent: Int) {
+@OptIn(UnstableApi::class)
+private fun applyVolume(player: ExoPlayer, volumePercent: Int) {
+    // ExoPlayer volume is 0..1; above 100% needs a loudness enhancer
+    // on the player's audio session, exactly as before.
     val level = (volumePercent / 100f).coerceIn(0f, 1f)
-    runCatching { player.setVolume(level, level) }
+    runCatching { player.volume = level }
     if (volumePercent > 100) {
         runCatching {
             val enhancer = android.media.audiofx.LoudnessEnhancer(player.audioSessionId)
