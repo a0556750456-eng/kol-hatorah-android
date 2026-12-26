@@ -213,7 +213,8 @@ private enum class Tab(val label: String) {
  */
 private data class StreamCandidate(
     val url: String,
-    val userAgent: String
+    val userAgent: String,
+    val height: Int = 0
 )
 
 /**
@@ -262,6 +263,7 @@ private class LessonPlaybackController {
     private var loadGeneration = 0
     private var prepared = false
     private var candidateAttempts = 0
+    private var autoUpgraded = false
     private var prepareStartedAtMs = 0L
 
     val isActive: Boolean get() = video != null && (loading || streamUrl.isNotBlank() || error.isNotBlank())
@@ -332,6 +334,7 @@ private class LessonPlaybackController {
         playing = false
         prepared = false
         candidateAttempts = 0
+        autoUpgraded = false
         positionMs = resumeMs
         durationMs = 0
         bufferedPositionMs = resumeMs
@@ -358,23 +361,27 @@ private class LessonPlaybackController {
     }
 
     /**
-     * How much media must be downloaded ahead before playback starts.
-     * Weak reception used to play one second and stop because the old
-     * MediaPlayer started almost immediately and had no controllable
-     * buffer. Low quality and audio are light, so they can afford to
-     * wait for a much larger cushion.
+     * YouTube-style start: begin within seconds on a light stream,
+     * then keep downloading far ahead in the background and (in
+     * automatic quality) step up once the buffer proves the
+     * connection can carry more. Waiting for 30-45 seconds of media
+     * before starting made long lessons never start on weak
+     * reception, while short ones eventually did.
      */
     private fun bufferForPlaybackMs(): Int = when {
-        audioOnly || chosenQuality == "נמוכה" -> 45_000
-        chosenQuality == "גבוהה" -> 20_000
-        else -> 30_000
+        audioOnly -> 2_000
+        chosenQuality == "גבוהה" -> 3_500
+        else -> 2_500
     }
 
     private fun buildLoadControl(): DefaultLoadControl {
+        // Small start/rebuffer cushions for a fast start, but a very
+        // large max buffer so downloading races far ahead in the
+        // background into the disk cache while the lesson plays.
         val (minBufferMs, maxBufferMs, afterRebufferMs) = when {
-            audioOnly || chosenQuality == "נמוכה" -> Triple(180_000, 1_800_000, 90_000)
-            chosenQuality == "גבוהה" -> Triple(90_000, 900_000, 45_000)
-            else -> Triple(120_000, 1_200_000, 60_000)
+            audioOnly || chosenQuality == "נמוכה" -> Triple(60_000, 1_800_000, 5_000)
+            chosenQuality == "גבוהה" -> Triple(45_000, 900_000, 8_000)
+            else -> Triple(60_000, 1_200_000, 6_000)
         }
         return DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -513,7 +520,7 @@ private class LessonPlaybackController {
                         // Weak reception: keep the same stream and try
                         // again patiently. Anything already downloaded
                         // stays in the disk cache for the retry.
-                        val delayMs = if (candidateAttempts == 0) 3000L else 7000L
+                        val delayMs = if (candidateAttempts == 0) 1500L else 3000L
                         loading = true
                         this@LessonPlaybackController.error = ""
                         val retryGeneration = loadGeneration
@@ -598,7 +605,29 @@ private class LessonPlaybackController {
                 prepared = true
                 loading = false
             }
+            maybeAutoUpgrade(player)
         }
+    }
+
+    /**
+     * Automatic quality starts on the lightest stream so playback
+     * begins in seconds, then steps up once, YouTube-style, only
+     * after the download has raced well ahead of the playhead,
+     * which proves the connection can carry the higher quality.
+     * The switch resumes at the same position.
+     */
+    private fun maybeAutoUpgrade(player: ExoPlayer) {
+        if (autoUpgraded || audioOnly || chosenQuality != "אוטומטית") return
+        if (!player.isPlaying) return
+        val currentHeight = candidates.getOrNull(candidateIndex)?.height ?: 0
+        if (currentHeight !in 1..240) return
+        val bufferedAheadMs = player.bufferedPosition - player.currentPosition
+        if (player.currentPosition < 15_000 || bufferedAheadMs < 60_000) return
+        val targetIndex = candidates.indexOfFirst { it.height in 241..480 }
+        if (targetIndex < 0) return
+        autoUpgraded = true
+        resumeAfterPrepareMs = player.currentPosition.toInt().coerceAtLeast(0)
+        prepareCandidate(targetIndex)
     }
 
     fun stopAndClear() {
@@ -975,7 +1004,7 @@ private fun VideoCard(
                 if (playback.loading && playback.bufferTargetMs > 0) {
                     val bufferedSeconds = ((playback.bufferedPositionMs - playback.positionMs).coerceAtLeast(0) / 1000)
                     Text(
-                        "טוען קדימה… נטענו $bufferedSeconds שניות, מתחיל אחרי ${playback.bufferTargetMs / 1000} שניות",
+                        "מתחיל תוך שניות ומוריד קדימה ברקע… נטענו $bufferedSeconds שניות",
                         color = Gold, fontSize = 12.sp
                     )
                 } else if (playback.bufferedPositionMs > playback.positionMs) {
@@ -1131,7 +1160,7 @@ private fun InAppPlayerScreen(
             if (playback.loading && playback.bufferTargetMs > 0) {
                 val bufferedSeconds = ((playback.bufferedPositionMs - playback.positionMs).coerceAtLeast(0) / 1000)
                 Text(
-                    "טוען קדימה כדי שלא ייעצר בקליטה חלשה… נטענו $bufferedSeconds שניות, מתחיל אחרי ${playback.bufferTargetMs / 1000} שניות",
+                    "מתחיל תוך שניות ומוריד קדימה ברקע… נטענו $bufferedSeconds שניות",
                     color = Gold, fontSize = 14.sp
                 )
             } else if (playback.bufferedPositionMs > playback.positionMs) {
@@ -1335,7 +1364,7 @@ private fun applyVolume(player: ExoPlayer, volumePercent: Int) {
  * order, so a rejected format falls through to the next instead of failing
  * the whole lesson.
  */
-private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Boolean): List<String> {
+private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Boolean): List<Pair<String, Int>> {
     val adaptive = streaming.optJSONArray("adaptiveFormats") ?: JSONArray()
     if (audioOnly) {
         val audioFormats = (0 until adaptive.length()).mapNotNull { adaptive.optJSONObject(it) }
@@ -1351,7 +1380,7 @@ private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Bo
             // stream so weak reception can actually begin playback.
             else -> m4a + other
         }
-        return ordered.map { it.optString("url") }.filter { it.isNotBlank() }.distinct()
+        return ordered.map { it.optString("url") to 0 }.filter { it.first.isNotBlank() }.distinctBy { it.first }
     }
     val formats = streaming.optJSONArray("formats") ?: JSONArray()
     val progressive = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
@@ -1360,27 +1389,35 @@ private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Bo
     val maxHeight = when (quality) {
         "גבוהה" -> 1080
         "נמוכה" -> 240
-        // Automatic starts light (360p) for weak reception; higher formats
-        // remain only as later fallbacks, never before the light ones.
+        // Automatic may step up to 480p once the buffer is healthy;
+        // it still starts on the lightest format in the ordering below.
+        "אוטומטית" -> 480
         else -> 360
     }
-    val atOrBelow = progressive.filter { it.optInt("height") in 1..maxHeight }.reversed()
+    val atOrBelow = progressive.filter { it.optInt("height") in 1..maxHeight }
     val above = progressive.filter { it.optInt("height") > maxHeight }
     val hls = streaming.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
-    val ordered = if (quality == "גבוהה") {
-        // Signed HLS is the only high-quality route some clients offer.
-        listOfNotNull(hls) + atOrBelow.map { it.optString("url") } + above.map { it.optString("url") }
-    } else {
-        atOrBelow.map { it.optString("url") } + above.map { it.optString("url") } + listOfNotNull(hls)
+    fun fmt(f: JSONObject) = f.optString("url") to f.optInt("height")
+    val ordered = when (quality) {
+        "גבוהה" ->
+            // Signed HLS is the only high-quality route some clients offer.
+            listOfNotNull(hls?.let { it to 1080 }) + atOrBelow.reversed().map(::fmt) + above.map(::fmt)
+        "אוטומטית", "נמוכה" ->
+            // Start on the lightest stream (144p/240p) so even a long
+            // lesson begins within seconds on weak reception; higher
+            // formats stay as fallbacks and for the automatic step-up.
+            atOrBelow.map(::fmt) + above.map(::fmt) + listOfNotNull(hls?.let { it to 1080 })
+        else ->
+            atOrBelow.reversed().map(::fmt) + above.map(::fmt) + listOfNotNull(hls?.let { it to 1080 })
     }
-    return ordered.filter { it.isNotBlank() }.distinct()
+    return ordered.filter { it.first.isNotBlank() }.distinctBy { it.first }
 }
 
 /** Visitor id from YouTube's public home page, like a normal browser session. */
 private fun fetchVisitorData(): String = runCatching {
     val connection = URL("https://www.youtube.com/?hl=he&gl=IL").openConnection() as HttpURLConnection
-    connection.connectTimeout = 15000
-    connection.readTimeout = 25000
+    connection.connectTimeout = 8000
+    connection.readTimeout = 12000
     connection.requestMethod = "GET"
     connection.setRequestProperty(
         "User-Agent",
@@ -1507,14 +1544,17 @@ private fun fetchDirectStreamCandidates(videoId: String, quality: String = "או
                 val urls = pickStreamUrls(streaming, quality, audioOnly)
                 if (urls.isNotEmpty()) {
                     successfulClients++
-                    urls.forEach { url ->
+                    urls.forEach { (url, height) ->
                         if (collected.none { it.url == url }) {
-                            collected += StreamCandidate(url, clientSpec.userAgent)
+                            collected += StreamCandidate(url, clientSpec.userAgent, height)
                         }
                     }
-                    // Two independent clients are enough fallback without
-                    // making weak reception wait for every identity.
-                    if (successfulClients >= 2 || collected.size >= 6) return collected
+                    // Start as soon as one client gave a usable set of
+                    // formats; waiting for a second identity only delays
+                    // the first frame on weak reception. Extra clients
+                    // are consulted only when the first gave too little.
+                    if (collected.size >= 3) return collected
+                    if (successfulClients >= 2) return collected
                 }
             }
             // No usable stream from this client: try the next identity
@@ -1540,10 +1580,11 @@ private fun fetchDirectStreamCandidates(videoId: String, quality: String = "או
         if (streaming != null) {
             val urls = pickStreamUrls(streaming, quality, audioOnly)
             if (urls.isNotEmpty()) {
-                return urls.map { url ->
+                return urls.map { (url, height) ->
                     StreamCandidate(
                         url,
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                        height
                     )
                 }
             }
@@ -2244,7 +2285,7 @@ private fun SettingsScreen(
                 Divider(color = Panel2)
                 Text("הפעלת הרצאות", color = Cream, fontWeight = FontWeight.Medium)
                 ChoiceRow(listOf("וידאו", "אודיו", "בחירה בכל סרטון"), playbackMode, onPlaybackMode)
-                Text("הבחירות באמת משנות את הניגון: נמוכה עד 240p, רגילה ואוטומטית מתחילות ב־360p או אודיו קל, גבוהה האיכות הגבוהה הזמינה. אפשר גם להחליף וידאו/אודיו ואיכות בתוך הנגן עצמו.", color = Muted, fontSize = 11.sp)
+                Text("הבחירות באמת משנות את הניגון: נמוכה עד 240p, אוטומטית מתחילה תוך שניות באיכות נמוכה ועולה לפי הקליטה כמו יוטיוב, רגילה מתחילה ב־360p, גבוהה האיכות הגבוהה הזמינה. אפשר גם להחליף וידאו/אודיו ואיכות בתוך הנגן עצמו.", color = Muted, fontSize = 11.sp)
             }
         }
         item {
