@@ -11,6 +11,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -29,11 +30,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.viewinterop.AndroidView
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.graphics.BitmapFactory
+import android.widget.VideoView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -84,7 +87,7 @@ private fun KolHaravApp() {
     var audioQuality by remember { mutableStateOf(prefs.getString("audio_quality", "אוטומטית") ?: "אוטומטית") }
     var playbackMode by remember { mutableStateOf(prefs.getString("playback_mode", "בחירה בכל סרטון") ?: "בחירה בכל סרטון") }
     var volumePercent by remember { mutableIntStateOf(prefs.getInt("volume_percent", 100).coerceIn(0, 200)) }
-    var playerUrl by remember { mutableStateOf("") }
+    var playerVideo by remember { mutableStateOf<RabbiVideo?>(null) }
 
     MaterialTheme(
         colorScheme = darkColorScheme(
@@ -126,7 +129,7 @@ private fun KolHaravApp() {
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) {
                     when (selectedTab) {
-                        Tab.HOME -> HomeScreen(approved, favorites, onToggleFavorite = { rabbi -> favorites = if (rabbi.channelId in favorites) favorites - rabbi.channelId else favorites + rabbi.channelId; prefs.edit().putStringSet("favorites", favorites).apply() }, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playerUrl = it; selectedTab = Tab.PLAYER })
+                        Tab.HOME -> HomeScreen(approved, favorites, onToggleFavorite = { rabbi -> favorites = if (rabbi.channelId in favorites) favorites - rabbi.channelId else favorites + rabbi.channelId; prefs.edit().putStringSet("favorites", favorites).apply() }, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playerVideo = it; selectedTab = Tab.PLAYER })
                         Tab.ADD -> AddRabbiScreen(
                             onBack = { selectedTab = Tab.SETTINGS },
                             approved = approved,
@@ -137,9 +140,9 @@ private fun KolHaravApp() {
                         )
                         Tab.FAVORITES -> FavoritesScreen(
                             approved.filter { favorites.contains(it.channelId) || favorites.contains(it.name) },
-                            onOpenVideo = { playerUrl = it; selectedTab = Tab.PLAYER }
+                            onOpenVideo = { playerVideo = it; selectedTab = Tab.PLAYER }
                         )
-                        Tab.PLAYER -> InAppPlayerScreen(playerUrl, onBack = { selectedTab = Tab.HOME })
+                        Tab.PLAYER -> InAppPlayerScreen(playerVideo, onBack = { selectedTab = Tab.HOME })
                         Tab.SETTINGS -> SettingsScreen(
                             videoQuality, { videoQuality = it; prefs.edit().putString("video_quality", it).apply() },
                             audioQuality, { audioQuality = it; prefs.edit().putString("audio_quality", it).apply() },
@@ -164,20 +167,18 @@ private fun HomeScreen(
     favorites: Set<String>,
     onToggleFavorite: (Rabbi) -> Unit,
     onAdd: () -> Unit,
-    onOpenVideo: (String) -> Unit
+    onOpenVideo: (RabbiVideo) -> Unit
 ) {
     var selectedCategory by remember { mutableIntStateOf(-1) }
-    var videos by remember { mutableStateOf<List<RabbiVideo>>(emptyList()) }
+    var allVideos by remember { mutableStateOf<List<RabbiVideo>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
 
-    fun loadCategory(category: Int) {
-        selectedCategory = category
-        videos = emptyList()
+    fun load() {
         val channelIds = rabbis.map { it.channelId }.filter { it.startsWith("UC") }.distinct()
         if (channelIds.isEmpty()) {
-            status = "עדיין אין רבנים מאושרים עם מזהה ערוץ תקין. הוסף ואשר רבנים תחילה."
+            status = "עדיין אין רבנים מאושרים. הוסף ואשר רבנים תחילה, ורק השיעורים שלהם יופיעו כאן."
             return
         }
         loading = true
@@ -188,19 +189,24 @@ private fun HomeScreen(
             }
             result.fold(
                 onSuccess = { all ->
-                    videos = all.filter { video ->
-                        when (category) {
-                            0 -> video.durationSeconds < 180
-                            1 -> video.durationSeconds >= 180 && video.durationSeconds <= 1200
-                            else -> video.durationSeconds > 1200
-                        }
-                    }
-                    status = if (videos.isEmpty()) "לא נמצאו כרגע סרטונים בקטגוריה הזו מהערוצים שאישרת. אפשר לנסות שוב מאוחר יותר."
-                        else "נמצאו ${videos.size} שיעורים מהערוצים המאושרים."
+                    allVideos = all
+                    status = if (all.isEmpty()) "לא נמצאו כרגע שיעורים מהערוצים שאישרת."
+                        else "נמצאו ${all.size} שיעורים מהערוצים המאושרים בלבד."
                 },
                 onFailure = { status = "טעינת השיעורים נכשלה: ${it.message ?: "שגיאת חיבור"}" }
             )
             loading = false
+        }
+    }
+
+    LaunchedEffect(rabbis.map { it.channelId }) { load() }
+
+    val videos = allVideos.filter { video ->
+        when (selectedCategory) {
+            0 -> video.durationSeconds < 180
+            1 -> video.durationSeconds >= 180 && video.durationSeconds <= 1200
+            2 -> video.durationSeconds > 1200
+            else -> true
         }
     }
 
@@ -221,61 +227,36 @@ private fun HomeScreen(
             }
         }
         item {
-            Box(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                    .background(Brush.linearGradient(listOf(Color(0xFF26374A), Color(0xFF171F2C))))
-                    .padding(20.dp)
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("לימוד שמתחבר ליום שלך", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    Text("התוכן שלך מתחיל כאן", color = Cream, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    Text("יוצגו רק סרטונים מהערוצים שאישרת.", color = Muted, fontSize = 13.sp)
-                }
-            }
-        }
-        item {
             Text("הספרייה שלך", color = Cream, fontSize = 19.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CategoryCard("שיעורים קצרים", "עד 3 דקות", Icons.Default.Bolt, Modifier.weight(1f), selectedCategory == 0) { loadCategory(0) }
-                CategoryCard("שיעורים בינוניים", "3–20 דקות", Icons.Default.Schedule, Modifier.weight(1f), selectedCategory == 1) { loadCategory(1) }
-                CategoryCard("שיעורים מלאים", "מעל 20 דקות", Icons.Default.MenuBook, Modifier.weight(1f), selectedCategory == 2) { loadCategory(2) }
+                CategoryCard("כל השיעורים", "מהמאושרים", Icons.Default.LibraryMusic, Modifier.weight(1f), selectedCategory == -1) { selectedCategory = -1 }
+                CategoryCard("שיעורים קצרים", "עד 3 דקות", Icons.Default.Bolt, Modifier.weight(1f), selectedCategory == 0) { selectedCategory = 0 }
+                CategoryCard("שיעורים בינוניים", "3–20 דקות", Icons.Default.Schedule, Modifier.weight(1f), selectedCategory == 1) { selectedCategory = 1 }
+                CategoryCard("שיעורים מלאים", "מעל 20 דקות", Icons.Default.MenuBook, Modifier.weight(1f), selectedCategory == 2) { selectedCategory = 2 }
             }
         }
-        if (selectedCategory >= 0) {
-            item {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(listOf("שיעורים קצרים", "שיעורים בינוניים", "שיעורים מלאים")[selectedCategory],
-                        color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { loadCategory(selectedCategory) }, enabled = !loading) {
-                        Icon(Icons.Default.Refresh, null, tint = Gold)
-                        Text("רענון", color = Gold)
-                    }
-                }
-                if (loading) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
-                }
-                if (status.isNotBlank()) Text(status, color = Muted, fontSize = 12.sp)
-            }
-            items(videos, key = { it.id }) { video ->
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel)
-                        .clickable { onOpenVideo("https://www.youtube.com/embed/${video.id}?autoplay=1") }
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(video.title, color = Cream, fontWeight = FontWeight.SemiBold, maxLines = 2)
-                        Text(video.channelName, color = Muted, fontSize = 12.sp)
-                        Text(video.durationLabel, color = Gold, fontSize = 12.sp)
-                    }
-                    Icon(Icons.Default.PlayCircle, null, tint = Gold, modifier = Modifier.size(34.dp))
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    when (selectedCategory) {
+                        0 -> "שיעורים קצרים"; 1 -> "שיעורים בינוניים"; 2 -> "שיעורים מלאים"; else -> "כל השיעורים"
+                    },
+                    color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { load() }, enabled = !loading) {
+                    Icon(Icons.Default.Refresh, null, tint = Gold)
+                    Text("רענון", color = Gold)
                 }
             }
-        } else {
-            item {
-                Text("בחר אחת משלוש הקטגוריות כדי לטעון שיעורים מהערוצים שאישרת.", color = Muted, fontSize = 12.sp)
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
+            if (status.isNotBlank()) Text(status, color = Muted, fontSize = 12.sp)
+            if (!loading && videos.isEmpty() && allVideos.isNotEmpty()) {
+                Text("אין שיעורים בקטגוריה הזו מהערוצים שאישרת.", color = Muted, fontSize = 12.sp)
             }
+        }
+        items(videos, key = { it.id }) { video ->
+            VideoCard(video) { onOpenVideo(video) }
         }
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -310,27 +291,308 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun InAppPlayerScreen(url: String, onBack: () -> Unit) {
-    Column(Modifier.fillMaxSize().background(Ink)) {
-        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, null, tint = Gold) }
-            Text("נגן קול הרב", color = Cream, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+private fun VideoCard(video: RabbiVideo, onClick: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Panel)
+            .clickable(onClick = onClick)
+    ) {
+        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Panel2)) {
+            LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
+            Box(
+                Modifier.align(Alignment.Center).size(54.dp).clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = "הפעל שיעור", tint = Color.White, modifier = Modifier.size(32.dp))
+            }
+            Box(
+                Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.7f)).padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(video.durationLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
-        if (url.isBlank()) {
-            Text("לא נבחר תוכן להפעלה.", color = Muted, modifier = Modifier.padding(20.dp))
-        } else {
-            AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
-                WebView(context).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.mediaPlaybackRequiresUserGesture = false
-                    webViewClient = WebViewClient()
-                    loadUrl(url)
-                }
-            }, update = { webView -> if (webView.url != url) webView.loadUrl(url) })
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(video.title, color = Cream, fontWeight = FontWeight.SemiBold, maxLines = 2)
+            Text(video.channelName, color = Muted, fontSize = 12.sp)
         }
     }
 }
+
+@Composable
+private fun LessonThumbnail(url: String, modifier: Modifier = Modifier) {
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, url) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val connection = URL(url).openConnection() as HttpURLConnection
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+                connection.setRequestProperty("User-Agent", "KolHaTorah-Android")
+                try {
+                    if (connection.responseCode in 200..299) {
+                        connection.inputStream.use { BitmapFactory.decodeStream(it) }
+                    } else null
+                } finally {
+                    connection.disconnect()
+                }
+            }.getOrNull()
+        }
+    }
+    val image = bitmap
+    if (image != null) {
+        Image(
+            bitmap = image.asImageBitmap(),
+            contentDescription = "תמונת השיעור",
+            modifier = modifier,
+            contentScale = ContentScale.Crop
+        )
+    } else {
+        Box(modifier.background(Panel2), contentAlignment = Alignment.Center) {
+            Icon(Icons.Default.AutoStories, null, tint = Gold, modifier = Modifier.size(36.dp))
+        }
+    }
+}
+
+@Composable
+private fun InAppPlayerScreen(video: RabbiVideo?, onBack: () -> Unit) {
+    var streamUrl by remember(video?.id) { mutableStateOf("") }
+    var error by remember(video?.id) { mutableStateOf("") }
+    var playing by remember(video?.id) { mutableStateOf(false) }
+    var positionMs by remember(video?.id) { mutableIntStateOf(0) }
+    var durationMs by remember(video?.id) { mutableIntStateOf(0) }
+    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(video?.id) {
+        val current = video ?: return@LaunchedEffect
+        error = ""
+        streamUrl = ""
+        val result = withContext(Dispatchers.IO) {
+            runCatching { fetchDirectStreamUrl(current.id) }
+        }
+        result.fold(
+            onSuccess = { streamUrl = it },
+            onFailure = { error = "לא הצלחנו לטעון את השיעור כרגע. בדוק חיבור אינטרנט ונסה שוב." }
+        )
+    }
+
+    LaunchedEffect(playing) {
+        while (playing) {
+            videoViewRef?.let { view ->
+                positionMs = view.currentPosition
+                if (view.duration > 0) durationMs = view.duration
+            }
+            kotlinx.coroutines.delay(500)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { videoViewRef?.stopPlayback() }
+    }
+
+    Column(Modifier.fillMaxSize().background(Ink)) {
+        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { videoViewRef?.stopPlayback(); onBack() }) {
+                Icon(Icons.Default.ArrowBack, null, tint = Gold)
+            }
+            Text("נגן קול הרב", color = Cream, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        if (video == null) {
+            Text("לא נבחר שיעור להפעלה.", color = Muted, modifier = Modifier.padding(20.dp))
+            return@Column
+        }
+        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
+            if (streamUrl.isNotBlank()) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { context ->
+                        VideoView(context).apply {
+                            videoViewRef = this
+                            setVideoURI(Uri.parse(streamUrl))
+                            setOnPreparedListener { player ->
+                                durationMs = player.duration
+                                start()
+                                playing = true
+                            }
+                            setOnCompletionListener { playing = false }
+                            setOnErrorListener { _, _, _ ->
+                                error = "הפעלת השיעור נכשלה. נסה שוב."
+                                playing = false
+                                true
+                            }
+                        }
+                    },
+                    update = { view -> videoViewRef = view }
+                )
+            } else {
+                LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
+                if (error.isBlank()) {
+                    CircularProgressIndicator(Modifier.align(Alignment.Center), color = Gold)
+                }
+            }
+        }
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(video.title, color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(video.channelName, color = Muted, fontSize = 13.sp)
+            if (error.isNotBlank()) {
+                Text(error, color = Color(0xFFE58D83), fontSize = 13.sp)
+                Button(
+                    onClick = {
+                        scope.launch {
+                            error = ""
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching { fetchDirectStreamUrl(video.id) }
+                            }
+                            result.fold(
+                                onSuccess = { url ->
+                                    streamUrl = url
+                                    videoViewRef?.setVideoURI(Uri.parse(url))
+                                    videoViewRef?.start()
+                                    playing = true
+                                },
+                                onFailure = { error = "לא הצלחנו לטעון את השיעור כרגע. בדוק חיבור אינטרנט ונסה שוב." }
+                            )
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
+                ) { Text("נסה שוב") }
+            }
+            if (durationMs > 0) {
+                Slider(
+                    value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat()),
+                    onValueChange = { value ->
+                        positionMs = value.toInt()
+                        videoViewRef?.seekTo(value.toInt())
+                    },
+                    valueRange = 0f..durationMs.toFloat()
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(formatPlaybackTime(positionMs), color = Muted, fontSize = 12.sp)
+                    Text(formatPlaybackTime(durationMs), color = Muted, fontSize = 12.sp)
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = {
+                    videoViewRef?.let { view ->
+                        val target = (view.currentPosition - 15000).coerceAtLeast(0)
+                        view.seekTo(target); positionMs = target
+                    }
+                }) { Icon(Icons.Default.Replay10, contentDescription = "חזרה 15 שניות", tint = Gold, modifier = Modifier.size(32.dp)) }
+                Spacer(Modifier.width(16.dp))
+                Button(
+                    onClick = {
+                        videoViewRef?.let { view ->
+                            if (view.isPlaying) { view.pause(); playing = false }
+                            else { view.start(); playing = true }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink),
+                    shape = CircleShape,
+                    modifier = Modifier.size(64.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Icon(
+                        if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (playing) "השהיה" else "הפעלה",
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+                Spacer(Modifier.width(16.dp))
+                IconButton(onClick = {
+                    videoViewRef?.let { view ->
+                        val target = view.currentPosition + 15000
+                        view.seekTo(target); positionMs = target
+                    }
+                }) { Icon(Icons.Default.Forward10, contentDescription = "קדימה 15 שניות", tint = Gold, modifier = Modifier.size(32.dp)) }
+            }
+        }
+    }
+}
+
+private fun formatPlaybackTime(ms: Int): String {
+    val totalSeconds = (ms / 1000).coerceAtLeast(0)
+    return if (totalSeconds >= 3600) {
+        "%d:%02d:%02d".format(totalSeconds / 3600, (totalSeconds % 3600) / 60, totalSeconds % 60)
+    } else {
+        "%d:%02d".format(totalSeconds / 60, totalSeconds % 60)
+    }
+}
+
+/**
+ * Resolves a direct media stream for one approved lesson so playback
+ * happens entirely in the app's own player. No YouTube page, search,
+ * recommendations or embedded YouTube interface is ever shown.
+ */
+private fun fetchDirectStreamUrl(videoId: String): String {
+    val clients = listOf(
+        Triple(
+            "ANDROID", "20.10.38",
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
+        ),
+        Triple(
+            "ANDROID_VR", "1.65.10",
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        )
+    )
+    var lastError: Exception? = null
+    for ((clientName, clientVersion, userAgent) in clients) {
+        try {
+            val client = JSONObject()
+                .put("clientName", clientName)
+                .put("clientVersion", clientVersion)
+                .put("hl", "he")
+                .put("gl", "IL")
+            if (clientName == "ANDROID") client.put("androidSdkVersion", 30)
+            if (clientName == "ANDROID_VR") {
+                client.put("deviceMake", "Oculus")
+                client.put("deviceModel", "Quest 3")
+                client.put("androidSdkVersion", 32)
+                client.put("osName", "Android")
+                client.put("osVersion", "12L")
+            }
+            val body = JSONObject()
+                .put("context", JSONObject().put("client", client))
+                .put("videoId", videoId)
+                .toString()
+            val connection = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .openConnection() as HttpURLConnection
+            connection.connectTimeout = 10000
+            connection.readTimeout = 15000
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setRequestProperty("User-Agent", userAgent)
+            val response = try {
+                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                if (connection.responseCode !in 200..299) {
+                    throw IllegalStateException("HTTP ${connection.responseCode}")
+                }
+                connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } finally {
+                connection.disconnect()
+            }
+            val streaming = JSONObject(response).optJSONObject("streamingData")
+                ?: throw IllegalStateException("אין נתוני הפעלה")
+            val formats = streaming.optJSONArray("formats") ?: JSONArray()
+            for (i in 0 until formats.length()) {
+                val format = formats.optJSONObject(i) ?: continue
+                val url = format.optString("url")
+                if (url.isNotBlank() && format.optString("mimeType").contains("video/mp4")) {
+                    return url
+                }
+            }
+            throw IllegalStateException("לא נמצא קובץ וידאו ישיר")
+        } catch (error: Exception) {
+            lastError = error
+        }
+    }
+    throw lastError ?: IllegalStateException("טעינת השיעור נכשלה")
+}
+
 @Composable
 private fun CategoryCard(
     title: String,
@@ -447,7 +709,7 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
         )
         val html = readYouTubePage(searchUrl)
         val initialData = extractYtInitialData(html)
-            ?: throw IllegalStateException("YouTube לא החזיר נתוני חיפוש קריאים")
+            ?: throw IllegalStateException("לא התקבלו נתוני ערוצים קריאים")
         collectYouTubeChannelCandidates(initialData)
             .filter { (name, id) -> name.startsWith("הרב") && id.startsWith("UC") && id.length > 10 }
             .distinctBy { it.second }
@@ -463,7 +725,7 @@ private fun searchIsraeliRabbisAutomatically(query: String): Pair<List<Rabbi>, S
     val verified = candidates.mapNotNull { (_, channelId) -> verifyIsraeliRabbiChannel(channelId) }
         .distinctBy { it.channelId }
     return verified to if (verified.isEmpty()) {
-        "נמצאו ${candidates.size} ערוצים, אבל YouTube לא הציג עבורם מדינת ישראל באופן מפורש. לפי הסינון, לא אושרו תוצאות."
+        "נמצאו ${candidates.size} ערוצים, אבל לא הוצגה עבורם מדינת ישראל באופן מפורש. לפי הסינון, לא אושרו תוצאות."
     } else {
         "נמצאו ${verified.size} ערוצים מאומתים מתוך ${candidates.size} שנבדקו. אפשר לאשר את הרבנים מהרשימה."
     }
@@ -534,7 +796,7 @@ private fun readYouTubePage(url: URL): String {
     connection.setRequestProperty("Accept-Language", "he-IL,he;q=0.9,en;q=0.8")
     return try {
         val code = connection.responseCode
-        if (code !in 200..299) throw IllegalStateException("YouTube החזיר שגיאה $code")
+        if (code !in 200..299) throw IllegalStateException("השרת החזיר שגיאה $code")
         connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
             val output = StringBuilder()
             val buffer = CharArray(8192)
@@ -543,7 +805,7 @@ private fun readYouTubePage(url: URL): String {
                 if (count < 0) break
                 output.append(buffer, 0, count)
                 if (output.length > 8 * 1024 * 1024) {
-                    throw IllegalStateException("דף YouTube גדול מדי לבדיקה בטוחה")
+                    throw IllegalStateException("הדף גדול מדי לבדיקה בטוחה")
                 }
             }
             output.toString()
@@ -758,20 +1020,51 @@ private fun readApi(url: URL): String {
 
 
 @Composable
-private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (String) -> Unit) {
-    Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("מועדפים", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (RabbiVideo) -> Unit) {
+    var videos by remember { mutableStateOf<List<RabbiVideo>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+
+    LaunchedEffect(rabbis.map { it.channelId }) {
         if (rabbis.isEmpty()) {
-            EmptyState(Icons.Default.BookmarkBorder, "אין עדיין מועדפים", "אפשר יהיה לסמן רבנים כמועדפים לאחר הוספתם.", null, {})
-        } else {
-            rabbis.forEach { rabbi ->
-                ListItem(
-                    headlineContent = { Text(rabbi.name, color = Cream) },
-                    supportingContent = { Text("רב מועדף", color = Muted) },
-                    leadingContent = { Icon(Icons.Default.Person, null, tint = Gold) },
-                    colors = ListItemDefaults.colors(containerColor = Panel)
-                )
+            videos = emptyList()
+            status = ""
+            return@LaunchedEffect
+        }
+        loading = true
+        status = "טוען שיעורים מהרבנים המועדפים..."
+        val result = withContext(Dispatchers.IO) {
+            runCatching { fetchApprovedRabbiVideos(rabbis) }
+        }
+        result.fold(
+            onSuccess = {
+                videos = it
+                status = if (it.isEmpty()) "לא נמצאו כרגע שיעורים מהרבנים המועדפים."
+                    else "נמצאו ${it.size} שיעורים מהרבנים המועדפים."
+            },
+            onFailure = { status = "טעינת השיעורים נכשלה: ${it.message ?: "שגיאת חיבור"}" }
+        )
+        loading = false
+    }
+
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Text("מועדפים", color = Cream, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            Text("רק שיעורים מהרבנים שסימנת כמועדפים.", color = Muted, fontSize = 13.sp)
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Gold)
+            if (status.isNotBlank()) Text(status, color = Muted, fontSize = 12.sp)
+        }
+        if (rabbis.isEmpty()) {
+            item {
+                EmptyState(Icons.Default.BookmarkBorder, "אין עדיין מועדפים", "אפשר לסמן רבנים כמועדפים במסך הראשי.", null, {})
             }
+        }
+        items(videos, key = { it.id }) { video ->
+            VideoCard(video) { onOpenVideo(video) }
         }
     }
 }
@@ -794,7 +1087,7 @@ private fun SettingsScreen(
         }
         item {
             SettingsSection("חיפוש ושיעורים", "חינמי, בלי מפתח ובלי חשבון") {
-                Text("האפליקציה מחפשת וטוענת שיעורים ישירות מדפי YouTube הציבוריים. אין צורך במפתח API, בשרת או בהגדרה ידנית.", color = Muted, fontSize = 12.sp)
+                Text("הכול בתוך האפליקציה: רק שיעורים מערוצים שאישרת, עם תמונות, לפי הסינונים. אין חיפוש פתוח ואין המלצות.", color = Muted, fontSize = 12.sp)
                 Text("הסינון קבוע: שם הערוץ חייב להתחיל ב״הרב״, מדינת הערוץ חייבת להיות ישראל במפורש, ויוצגו רק שיעורים מערוצים שאישרת.", color = Gold, fontSize = 12.sp)
                 Text("השיעורים מחולקים לפי אורך: קצרים עד 3 דקות, בינוניים 3–20 דקות, ומלאים מעל 20 דקות.", color = Muted, fontSize = 12.sp)
             }
@@ -820,7 +1113,7 @@ private fun SettingsScreen(
                     Text("100% רגיל", color = Muted, fontSize = 10.sp)
                     Text("200%", color = Muted, fontSize = 10.sp)
                 }
-                Text("הנגן המוטמע של YouTube מוגבל לעוצמה של עד 100%; מדרגות מעל 100% יישמרו כהעדפה אך לא יוכלו להגביר את הנגן הזה.", color = Muted, fontSize = 11.sp)
+                Text("השיעורים מתנגנים בנגן של קול הרב בלבד, בלי ממשק חיצוני.", color = Muted, fontSize = 11.sp)
             }
         }
         item {
@@ -889,7 +1182,7 @@ private fun SettingsScreen(
                 Button(onClick = { checkForUpdates() }, enabled = !checking, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)) {
                     Text(if (checking) "בודק..." else "בדוק עדכון עכשיו")
                 }
-                OutlinedButton(onClick = { openYouTube(updateContext, releaseUrl) }, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = { openExternal(updateContext, releaseUrl) }, modifier = Modifier.fillMaxWidth()) {
                     Text("הורדת העדכון")
                 }
                 Text("הבדיקה מתבצעת אוטומטית בכניסה להגדרות. התקנת APK מחייבת אישור משתמש, והעדכון יפעל רק אם קובץ ההתקנה פורסם וחתום באותו מפתח של האפליקציה המותקנת.", color = Muted, fontSize = 11.sp)
@@ -954,7 +1247,7 @@ private fun EmptyState(
     }
 }
 
-private fun openYouTube(context: Context, url: String) {
+private fun openExternal(context: Context, url: String) {
     runCatching {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }
