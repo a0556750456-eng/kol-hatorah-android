@@ -14,6 +14,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -103,6 +105,11 @@ private data class RabbiVideo(
         get() = if (durationSeconds >= 3600) "%d:%02d:%02d".format(durationSeconds / 3600, (durationSeconds % 3600) / 60, durationSeconds % 60) else "%d:%02d".format(durationSeconds / 60, durationSeconds % 60)
 }
 
+private object LessonCache {
+    var key: String = ""
+    var videos: List<RabbiVideo> = emptyList()
+}
+
 private enum class Tab(val label: String) {
     HOME("ראשי"), ADD("ניהול רבנים"), FAVORITES("מועדפים"), SETTINGS("הגדרות"), PLAYER("נגן")
 }
@@ -119,6 +126,14 @@ private fun KolHaravApp() {
     var playbackMode by remember { mutableStateOf(prefs.getString("playback_mode", "בחירה בכל סרטון") ?: "בחירה בכל סרטון") }
     var volumePercent by remember { mutableIntStateOf(prefs.getInt("volume_percent", 100).coerceIn(0, 200)) }
     var playerVideo by remember { mutableStateOf<RabbiVideo?>(null) }
+    var playerPlaylist by remember { mutableStateOf<List<RabbiVideo>>(emptyList()) }
+    var playerIndex by remember { mutableIntStateOf(0) }
+    fun openPlaylist(playlist: List<RabbiVideo>, video: RabbiVideo) {
+        playerPlaylist = playlist
+        playerIndex = playlist.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
+        playerVideo = playlist.getOrNull(playerIndex) ?: video
+        selectedTab = Tab.PLAYER
+    }
 
     MaterialTheme(
         colorScheme = darkColorScheme(
@@ -160,7 +175,7 @@ private fun KolHaravApp() {
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) {
                     when (selectedTab) {
-                        Tab.HOME -> HomeScreen(approved, favorites, onToggleFavorite = { rabbi -> favorites = if (rabbi.channelId in favorites) favorites - rabbi.channelId else favorites + rabbi.channelId; prefs.edit().putStringSet("favorites", favorites).apply() }, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playerVideo = it; selectedTab = Tab.PLAYER })
+                        Tab.HOME -> HomeScreen(approved, favorites, onToggleFavorite = { rabbi -> favorites = if (rabbi.channelId in favorites) favorites - rabbi.channelId else favorites + rabbi.channelId; prefs.edit().putStringSet("favorites", favorites).commit() }, onAdd = { selectedTab = Tab.ADD }, onOpenVideo = { playlist, video -> openPlaylist(playlist, video) })
                         Tab.ADD -> AddRabbiScreen(
                             onBack = { selectedTab = Tab.SETTINGS },
                             approved = approved,
@@ -171,9 +186,19 @@ private fun KolHaravApp() {
                         )
                         Tab.FAVORITES -> FavoritesScreen(
                             approved.filter { favorites.contains(it.channelId) || favorites.contains(it.name) },
-                            onOpenVideo = { playerVideo = it; selectedTab = Tab.PLAYER }
+                            onOpenVideo = { playlist, video -> openPlaylist(playlist, video) }
                         )
-                        Tab.PLAYER -> InAppPlayerScreen(playerVideo, videoQuality, audioQuality, playbackMode, volumePercent, onBack = { selectedTab = Tab.HOME })
+                        Tab.PLAYER -> InAppPlayerScreen(
+                            playerVideo, playerPlaylist, playerIndex,
+                            videoQuality, audioQuality, playbackMode, volumePercent,
+                            onSelectVideo = { index ->
+                                playerPlaylist.getOrNull(index)?.let { next ->
+                                    playerIndex = index
+                                    playerVideo = next
+                                }
+                            },
+                            onBack = { selectedTab = Tab.HOME }
+                        )
                         Tab.SETTINGS -> SettingsScreen(
                             videoQuality, { videoQuality = it; prefs.edit().putString("video_quality", it).apply() },
                             audioQuality, { audioQuality = it; prefs.edit().putString("audio_quality", it).apply() },
@@ -182,7 +207,7 @@ private fun KolHaravApp() {
                                 approved = approved.filterNot { it.channelId == rabbi.channelId }
                                 favorites = favorites - rabbi.channelId - rabbi.name
                                 saveRabbis(prefs, approved)
-                                prefs.edit().putStringSet("favorites", favorites).apply()
+                                prefs.edit().putStringSet("favorites", favorites).commit()
                             }
                         )
                     }
@@ -198,15 +223,23 @@ private fun HomeScreen(
     favorites: Set<String>,
     onToggleFavorite: (Rabbi) -> Unit,
     onAdd: () -> Unit,
-    onOpenVideo: (RabbiVideo) -> Unit
+    onOpenVideo: (List<RabbiVideo>, RabbiVideo) -> Unit
 ) {
     var selectedCategory by remember { mutableIntStateOf(-1) }
-    var allVideos by remember { mutableStateOf<List<RabbiVideo>>(emptyList()) }
+    val cacheKey = rabbis.joinToString(",") { it.channelId }
+    var allVideos by remember {
+        mutableStateOf(if (LessonCache.key == cacheKey) LessonCache.videos else emptyList())
+    }
     var loading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
 
-    fun load() {
+    fun load(force: Boolean = false) {
+        if (!force && LessonCache.key == cacheKey && LessonCache.videos.isNotEmpty()) {
+            allVideos = LessonCache.videos
+            status = "נמצאו ${allVideos.size} שיעורים שמתאימים לשמות הרבנים או לערוצים שאישרת בלבד."
+            return
+        }
         if (rabbis.isEmpty()) {
             status = "עדיין אין רבנים ברשימה. הוסף שם רב, ורק שיעורים שמתאימים לשם שלו יופיעו כאן."
             return
@@ -220,6 +253,8 @@ private fun HomeScreen(
             result.fold(
                 onSuccess = { all ->
                     allVideos = all
+                    LessonCache.key = cacheKey
+                    LessonCache.videos = all
                     status = if (all.isEmpty()) "לא נמצאו כרגע שיעורים שמתאימים לשמות הרבנים ברשימה."
                         else "נמצאו ${all.size} שיעורים שמתאימים לשמות הרבנים או לערוצים שאישרת בלבד."
                 },
@@ -274,7 +309,7 @@ private fun HomeScreen(
                     },
                     color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)
                 )
-                TextButton(onClick = { load() }, enabled = !loading) {
+                TextButton(onClick = { load(force = true) }, enabled = !loading) {
                     Icon(Icons.Default.Refresh, null, tint = Gold)
                     Text("רענון", color = Gold)
                 }
@@ -286,7 +321,7 @@ private fun HomeScreen(
             }
         }
         items(videos, key = { it.id }) { video ->
-            VideoCard(video) { onOpenVideo(video) }
+            VideoCard(video) { onOpenVideo(videos, video) }
         }
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -384,7 +419,17 @@ private fun LessonThumbnail(url: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun InAppPlayerScreen(video: RabbiVideo?, videoQuality: String, audioQuality: String, playbackMode: String, volumePercent: Int, onBack: () -> Unit) {
+private fun InAppPlayerScreen(
+    video: RabbiVideo?,
+    playlist: List<RabbiVideo>,
+    playlistIndex: Int,
+    videoQuality: String,
+    audioQuality: String,
+    playbackMode: String,
+    volumePercent: Int,
+    onSelectVideo: (Int) -> Unit,
+    onBack: () -> Unit
+) {
     var streamUrl by remember(video?.id) { mutableStateOf("") }
     var error by remember(video?.id) { mutableStateOf("") }
     var playing by remember(video?.id) { mutableStateOf(false) }
@@ -396,6 +441,7 @@ private fun InAppPlayerScreen(video: RabbiVideo?, videoQuality: String, audioQua
         mutableStateOf(if (playbackMode == "אודיו") audioQuality else videoQuality)
     }
     var resumeMs by remember(video?.id) { mutableIntStateOf(0) }
+    var dragTotal by remember(video?.id) { mutableStateOf(0f) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(video?.id, audioOnly, chosenQuality) {
@@ -447,7 +493,25 @@ private fun InAppPlayerScreen(video: RabbiVideo?, videoQuality: String, audioQua
             Text("לא נבחר שיעור להפעלה.", color = Muted, modifier = Modifier.padding(20.dp))
             return@Column
         }
-        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)
+                .pointerInput(video?.id, playlistIndex, playlist.size) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { dragTotal = 0f },
+                        onDragEnd = {
+                            // RTL: swipe left = next lesson, swipe right = previous.
+                            when {
+                                dragTotal < -80f && playlistIndex < playlist.lastIndex ->
+                                    onSelectVideo(playlistIndex + 1)
+                                dragTotal > 80f && playlistIndex > 0 ->
+                                    onSelectVideo(playlistIndex - 1)
+                            }
+                            dragTotal = 0f
+                        },
+                        onHorizontalDrag = { _, amount -> dragTotal += amount }
+                    )
+                }
+        ) {
             if (streamUrl.isNotBlank()) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -491,6 +555,38 @@ private fun InAppPlayerScreen(video: RabbiVideo?, videoQuality: String, audioQua
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(video.title, color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Text(video.channelName, color = Muted, fontSize = 13.sp)
+            if (playlist.size > 1) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = { onSelectVideo(playlistIndex - 1) },
+                        enabled = playlistIndex > 0
+                    ) {
+                        Icon(Icons.Default.SkipPrevious, contentDescription = "שיעור קודם")
+                        Spacer(Modifier.width(4.dp))
+                        Text("שיעור קודם")
+                    }
+                    Text(
+                        "${playlistIndex + 1} מתוך ${playlist.size}",
+                        color = Muted, fontSize = 12.sp
+                    )
+                    OutlinedButton(
+                        onClick = { onSelectVideo(playlistIndex + 1) },
+                        enabled = playlistIndex < playlist.lastIndex
+                    ) {
+                        Text("שיעור הבא")
+                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Default.SkipNext, contentDescription = "שיעור הבא")
+                    }
+                }
+                Text(
+                    "אפשר גם להחליק ימינה או שמאלה על התמונה למעבר בין שיעורים, בלי לטעון מחדש את כל הרשימה.",
+                    color = Muted, fontSize = 11.sp
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterChip(selected = !audioOnly, onClick = {
                     resumeMs = videoViewRef?.currentPosition ?: positionMs
@@ -645,6 +741,27 @@ private fun pickStreamUrl(streaming: JSONObject, quality: String, audioOnly: Boo
     return chosen?.optString("url")?.takeIf { it.isNotBlank() }
 }
 
+/** Visitor id from YouTube's public home page, like a normal browser session. */
+private fun fetchVisitorData(): String = runCatching {
+    val connection = URL("https://www.youtube.com/?hl=he&gl=IL").openConnection() as HttpURLConnection
+    connection.connectTimeout = 10000
+    connection.readTimeout = 15000
+    connection.requestMethod = "GET"
+    connection.setRequestProperty(
+        "User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    connection.setRequestProperty("Accept-Language", "he-IL,he;q=0.9,en;q=0.8")
+    connection.setRequestProperty("Cookie", "CONSENT=YES+cb.20240101-00-p0.he+FX+1; SOCS=CAI")
+    try {
+        if (connection.responseCode !in 200..299) return@runCatching ""
+        val html = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        Regex("\"visitorData\":\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1).orEmpty()
+    } finally {
+        connection.disconnect()
+    }
+}.getOrDefault("")
+
 private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומטית", audioOnly: Boolean = false): String {
     // Current client identities. The numeric client id headers are required:
     // without them YouTube answers with no streamingData at all, which the
@@ -655,13 +772,31 @@ private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומ�
             "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
         PlayerClient("IOS", 5, "20.49.6",
             "com.google.ios.youtube/20.49.6 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X;)"),
+        PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", 85, "2.0",
+            "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36"),
+        PlayerClient("WEB_EMBEDDED_PLAYER", 56, "1.20241201.01.00",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        PlayerClient("MWEB", 2, "2.20241202.07.00",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"),
         PlayerClient("ANDROID", 3, "21.02.35",
             "com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip"),
-        PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", 85, "2.0",
-            "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36")
+        PlayerClient("WEB", 1, "2.20241202.01.00",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
     )
+    // A fresh visitor id from YouTube's own public page is what a normal
+    // browser session sends. Without it YouTube often answers with the
+    // "sign in to confirm you're not a bot" block. This is not account
+    // sign-in and does not bypass any account verification.
+    var visitorData = fetchVisitorData()
     var lastError: Exception? = null
     var playabilityReason = ""
+    for (pass in 1..2) {
+    if (pass == 2) {
+        // Bot block on every client: wait briefly and retry once with a
+        // fresh visitor id, exactly like reloading the page would.
+        Thread.sleep(2500)
+        visitorData = fetchVisitorData()
+    }
     for (clientSpec in clients) {
         try {
             val client = JSONObject()
@@ -669,6 +804,7 @@ private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומ�
                 .put("clientVersion", clientSpec.version)
                 .put("hl", "he")
                 .put("gl", "IL")
+            if (visitorData.isNotBlank()) client.put("visitorData", visitorData)
             when (clientSpec.name) {
                 "ANDROID" -> client.put("androidSdkVersion", 30)
                 "ANDROID_VR" -> {
@@ -707,6 +843,9 @@ private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומ�
             connection.setRequestProperty("User-Agent", clientSpec.userAgent)
             connection.setRequestProperty("X-YouTube-Client-Name", clientSpec.id.toString())
             connection.setRequestProperty("X-YouTube-Client-Version", clientSpec.version)
+            if (visitorData.isNotBlank()) {
+                connection.setRequestProperty("X-Goog-Visitor-Id", visitorData)
+            }
             connection.setRequestProperty("Origin", "https://www.youtube.com")
             connection.setRequestProperty("Referer", "https://www.youtube.com/watch?v=$videoId")
             val response = try {
@@ -740,6 +879,10 @@ private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומ�
             lastError = error
         }
     }
+    val botBlocked = playabilityReason.contains("Sign in", true) ||
+        playabilityReason.contains("bot", true)
+    if (!botBlocked) break
+    }
     // Last resort: the public watch page embeds a player response.
     try {
         val page = readYouTubePage(URL("https://www.youtube.com/watch?v=$videoId&hl=he&gl=IL"))
@@ -756,9 +899,9 @@ private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומ�
     throw IllegalStateException(
         when {
             playabilityReason.contains("Sign in", true) || playabilityReason.contains("bot", true) ->
-                "יוטיוב חסם זמנית את ההפעלה מהמכשיר. זו לא בעיית קליטה, נסה שוב בעוד כמה דקות."
+                "יוטיוב ביקש אימות נגד בוטים וחסם זמנית את ההפעלה מהמכשיר. ניסינו כמה דרכי חיבור חוקיות. זו לא בעיית קליטה ולא צריך להיכנס לחשבון, נסה שוב בעוד כמה דקות או ברשת אחרת."
             playabilityReason.isNotBlank() ->
-                "השיעור לא זמין להפעלה כרגע: $playabilityReason"
+                "השיעור לא זמין להפעלה כרגע. נסה שוב בעוד כמה דקות או בחר שיעור אחר."
             else -> lastError?.message?.takeIf { it.isNotBlank() }
                 ?: "טעינת השיעור נכשלה. נסה שוב."
         }
@@ -1339,12 +1482,20 @@ private fun readApi(url: URL): String {
 
 
 @Composable
-private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (RabbiVideo) -> Unit) {
-    var videos by remember { mutableStateOf<List<RabbiVideo>>(emptyList()) }
+private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (List<RabbiVideo>, RabbiVideo) -> Unit) {
+    val cacheKey = "fav:" + rabbis.joinToString(",") { it.channelId }
+    var videos by remember {
+        mutableStateOf(if (LessonCache.key == cacheKey) LessonCache.videos else emptyList())
+    }
     var loading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
 
     LaunchedEffect(rabbis.map { it.channelId }) {
+        if (LessonCache.key == cacheKey && LessonCache.videos.isNotEmpty()) {
+            videos = LessonCache.videos
+            status = "נמצאו ${videos.size} שיעורים מהרבנים המועדפים."
+            return@LaunchedEffect
+        }
         if (rabbis.isEmpty()) {
             videos = emptyList()
             status = ""
@@ -1358,6 +1509,8 @@ private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (RabbiVideo) -> Un
         result.fold(
             onSuccess = {
                 videos = it
+                LessonCache.key = cacheKey
+                LessonCache.videos = it
                 status = if (it.isEmpty()) "לא נמצאו כרגע שיעורים מהרבנים המועדפים."
                     else "נמצאו ${it.size} שיעורים מהרבנים המועדפים."
             },
@@ -1383,7 +1536,7 @@ private fun FavoritesScreen(rabbis: List<Rabbi>, onOpenVideo: (RabbiVideo) -> Un
             }
         }
         items(videos, key = { it.id }) { video ->
-            VideoCard(video) { onOpenVideo(video) }
+            VideoCard(video) { onOpenVideo(videos, video) }
         }
     }
 }
@@ -1576,17 +1729,32 @@ private fun openExternal(context: Context, url: String) {
 }
 
 
-private fun loadRabbis(prefs: android.content.SharedPreferences): List<Rabbi> {
-    val json = prefs.getString("approved_rabbis", "[]") ?: "[]"
-    return runCatching {
-        val array = JSONArray(json)
-        (0 until array.length()).map { i ->
+private fun parseRabbisJson(json: String): List<Rabbi> = runCatching {
+    val array = JSONArray(json)
+    (0 until array.length()).mapNotNull { i ->
+        runCatching {
             val item = array.getJSONObject(i)
-            Rabbi(item.optString("name"), item.optString("channelId"), item.optString("channelUrl"), item.optString("countryCode")).takeIf {
-                it.isNameOnly || (it.name.startsWith("הרב") && hasHebrewTitle(it.name))
-            }
-        }
-    }.getOrDefault(emptyList()).filter { it != null }.map { it!! }
+            val name = item.optString("name").trim()
+            if (name.isBlank()) null
+            else Rabbi(
+                name,
+                item.optString("channelId").ifBlank { "NAME:" + normalizeHebrew(name) },
+                item.optString("channelUrl"),
+                item.optString("countryCode")
+            )
+        }.getOrNull()
+    }
+}.getOrDefault(emptyList())
+
+private fun loadRabbis(prefs: android.content.SharedPreferences): List<Rabbi> {
+    // Main copy, then backup copy, then the plain-names list. A name the
+    // user added must survive close/reopen even if one copy is damaged.
+    val main = parseRabbisJson(prefs.getString("approved_rabbis", "[]") ?: "[]")
+    val backup = parseRabbisJson(prefs.getString("approved_rabbis_backup", "[]") ?: "[]")
+    val plainNames = (prefs.getString("rabbi_names", "") ?: "")
+        .split("\n").map { it.trim() }.filter { it.isNotBlank() }
+        .map { nameOnlyRabbi(it) }
+    return (main + backup + plainNames).distinctBy { it.channelId }
 }
 
 private fun saveRabbis(prefs: android.content.SharedPreferences, rabbis: List<Rabbi>) {
@@ -1594,5 +1762,13 @@ private fun saveRabbis(prefs: android.content.SharedPreferences, rabbis: List<Ra
     rabbis.forEach { rabbi ->
         array.put(JSONObject().put("name", rabbi.name).put("channelId", rabbi.channelId).put("channelUrl", rabbi.channelUrl).put("countryCode", rabbi.countryCode))
     }
-    prefs.edit().putString("approved_rabbis", array.toString()).apply()
+    val json = array.toString()
+    val names = rabbis.joinToString("\n") { it.name }
+    // commit() writes to disk immediately, so closing the app right after
+    // adding a rabbi cannot lose the name the way async apply() could.
+    prefs.edit()
+        .putString("approved_rabbis", json)
+        .putString("approved_rabbis_backup", json)
+        .putString("rabbi_names", names)
+        .commit()
 }
