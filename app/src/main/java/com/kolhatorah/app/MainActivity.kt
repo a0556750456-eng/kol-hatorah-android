@@ -166,7 +166,7 @@ private fun KolHaravApp() {
                             approved.filter { favorites.contains(it.channelId) || favorites.contains(it.name) },
                             onOpenVideo = { playerVideo = it; selectedTab = Tab.PLAYER }
                         )
-                        Tab.PLAYER -> InAppPlayerScreen(playerVideo, onBack = { selectedTab = Tab.HOME })
+                        Tab.PLAYER -> InAppPlayerScreen(playerVideo, videoQuality, audioQuality, playbackMode, volumePercent, onBack = { selectedTab = Tab.HOME })
                         Tab.SETTINGS -> SettingsScreen(
                             videoQuality, { videoQuality = it; prefs.edit().putString("video_quality", it).apply() },
                             audioQuality, { audioQuality = it; prefs.edit().putString("audio_quality", it).apply() },
@@ -377,24 +377,40 @@ private fun LessonThumbnail(url: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun InAppPlayerScreen(video: RabbiVideo?, onBack: () -> Unit) {
+private fun InAppPlayerScreen(video: RabbiVideo?, videoQuality: String, audioQuality: String, playbackMode: String, volumePercent: Int, onBack: () -> Unit) {
     var streamUrl by remember(video?.id) { mutableStateOf("") }
     var error by remember(video?.id) { mutableStateOf("") }
     var playing by remember(video?.id) { mutableStateOf(false) }
     var positionMs by remember(video?.id) { mutableIntStateOf(0) }
     var durationMs by remember(video?.id) { mutableIntStateOf(0) }
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+    var audioOnly by remember(video?.id, playbackMode) { mutableStateOf(playbackMode == "אודיו") }
+    var chosenQuality by remember(video?.id, videoQuality, audioQuality) {
+        mutableStateOf(if (playbackMode == "אודיו") audioQuality else videoQuality)
+    }
+    var resumeMs by remember(video?.id) { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(video?.id) {
+    LaunchedEffect(video?.id, audioOnly, chosenQuality) {
         val current = video ?: return@LaunchedEffect
         error = ""
-        streamUrl = ""
         val result = withContext(Dispatchers.IO) {
-            runCatching { fetchDirectStreamUrl(current.id) }
+            runCatching { fetchDirectStreamUrl(current.id, chosenQuality, audioOnly) }
         }
         result.fold(
-            onSuccess = { streamUrl = it },
+            onSuccess = { url ->
+                streamUrl = url
+                videoViewRef?.let { view ->
+                    view.setVideoURI(Uri.parse(url))
+                    view.setOnPreparedListener { player ->
+                        durationMs = player.duration
+                        applyVolume(player, volumePercent)
+                        if (resumeMs > 0) view.seekTo(resumeMs)
+                        view.start()
+                        playing = true
+                    }
+                }
+            },
             onFailure = { error = friendlyConnectionError(it) }
         )
     }
@@ -434,6 +450,8 @@ private fun InAppPlayerScreen(video: RabbiVideo?, onBack: () -> Unit) {
                             setVideoURI(Uri.parse(streamUrl))
                             setOnPreparedListener { player ->
                                 durationMs = player.duration
+                                applyVolume(player, volumePercent)
+                                if (resumeMs > 0) seekTo(resumeMs)
                                 start()
                                 playing = true
                             }
@@ -447,8 +465,17 @@ private fun InAppPlayerScreen(video: RabbiVideo?, onBack: () -> Unit) {
                     },
                     update = { view -> videoViewRef = view }
                 )
-            } else {
+            }
+            if (audioOnly) {
                 LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
+                Box(
+                    Modifier.align(Alignment.BottomStart).padding(10.dp)
+                        .clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) { Text("אודיו בלבד · איכות $chosenQuality", color = Color.White, fontSize = 11.sp) }
+            }
+            if (streamUrl.isBlank()) {
+                if (!audioOnly) LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
                 if (error.isBlank()) {
                     CircularProgressIndicator(Modifier.align(Alignment.Center), color = Gold)
                 }
@@ -457,6 +484,26 @@ private fun InAppPlayerScreen(video: RabbiVideo?, onBack: () -> Unit) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(video.title, color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Text(video.channelName, color = Muted, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = !audioOnly, onClick = {
+                    resumeMs = videoViewRef?.currentPosition ?: positionMs
+                    chosenQuality = videoQuality; audioOnly = false
+                }, label = { Text("וידאו") })
+                FilterChip(selected = audioOnly, onClick = {
+                    resumeMs = videoViewRef?.currentPosition ?: positionMs
+                    chosenQuality = audioQuality; audioOnly = true
+                }, label = { Text("אודיו") })
+                listOf("רגילה", "אוטומטית", "גבוהה").forEach { quality ->
+                    FilterChip(selected = chosenQuality == quality, onClick = {
+                        resumeMs = videoViewRef?.currentPosition ?: positionMs
+                        chosenQuality = quality
+                    }, label = { Text(quality, fontSize = 11.sp) })
+                }
+            }
+            Text(
+                if (audioOnly) "מנגן אודיו בלבד באיכות $chosenQuality" else "מנגן וידאו באיכות $chosenQuality",
+                color = Muted, fontSize = 11.sp
+            )
             if (error.isNotBlank()) {
                 Text(error, color = Color(0xFFE58D83), fontSize = 13.sp)
                 Button(
@@ -464,7 +511,7 @@ private fun InAppPlayerScreen(video: RabbiVideo?, onBack: () -> Unit) {
                         scope.launch {
                             error = ""
                             val result = withContext(Dispatchers.IO) {
-                                runCatching { fetchDirectStreamUrl(video.id) }
+                                runCatching { fetchDirectStreamUrl(video.id, chosenQuality, audioOnly) }
                             }
                             result.fold(
                                 onSuccess = { url ->
@@ -550,7 +597,19 @@ private fun formatPlaybackTime(ms: Int): String {
  * happens entirely in the app's own player. No YouTube page, search,
  * recommendations or embedded YouTube interface is ever shown.
  */
-private fun fetchDirectStreamUrl(videoId: String): String {
+private fun applyVolume(player: android.media.MediaPlayer, volumePercent: Int) {
+    val level = (volumePercent / 100f).coerceIn(0f, 1f)
+    runCatching { player.setVolume(level, level) }
+    if (volumePercent > 100) {
+        runCatching {
+            val enhancer = android.media.audiofx.LoudnessEnhancer(player.audioSessionId)
+            enhancer.setTargetGain((volumePercent - 100) * 10)
+            enhancer.enabled = true
+        }
+    }
+}
+
+private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומטית", audioOnly: Boolean = false): String {
     val clients = listOf(
         Triple(
             "ANDROID", "20.10.38",
@@ -600,14 +659,33 @@ private fun fetchDirectStreamUrl(videoId: String): String {
             }
             val streaming = JSONObject(response).optJSONObject("streamingData")
                 ?: throw IllegalStateException("אין נתוני הפעלה")
-            val formats = streaming.optJSONArray("formats") ?: JSONArray()
-            for (i in 0 until formats.length()) {
-                val format = formats.optJSONObject(i) ?: continue
-                val url = format.optString("url")
-                if (url.isNotBlank() && format.optString("mimeType").contains("video/mp4")) {
-                    return url
+            if (audioOnly) {
+                val adaptive = streaming.optJSONArray("adaptiveFormats") ?: JSONArray()
+                val audioFormats = (0 until adaptive.length()).mapNotNull { adaptive.optJSONObject(it) }
+                    .filter {
+                        it.optString("url").isNotBlank() &&
+                            it.optString("mimeType").contains("audio/mp4")
+                    }
+                    .sortedBy { it.optInt("bitrate") }
+                val chosen = when (quality) {
+                    "גבוהה" -> audioFormats.lastOrNull()
+                    "רגילה" -> audioFormats.firstOrNull()
+                    else -> audioFormats.getOrNull(audioFormats.size / 2) ?: audioFormats.firstOrNull()
                 }
+                if (chosen != null) return chosen.optString("url")
+                throw IllegalStateException("לא נמצא קובץ אודיו ישיר")
             }
+            val formats = streaming.optJSONArray("formats") ?: JSONArray()
+            val videoFormats = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
+                .filter {
+                    it.optString("url").isNotBlank() &&
+                        it.optString("mimeType").contains("video/mp4")
+                }
+                .sortedBy { it.optInt("height") }
+            val maxHeight = when (quality) { "גבוהה" -> 1080; "רגילה" -> 360; else -> 480 }
+            val chosen = videoFormats.lastOrNull { it.optInt("height") in 1..maxHeight }
+                ?: videoFormats.firstOrNull()
+            if (chosen != null) return chosen.optString("url")
             throw IllegalStateException("לא נמצא קובץ וידאו ישיר")
         } catch (error: Exception) {
             lastError = error
@@ -850,11 +928,11 @@ private fun friendlyConnectionError(error: Throwable): String = when (error) {
 private fun readYouTubePage(url: URL): String {
     var lastError: Exception? = null
     // Weak reception gets real retries instead of one short attempt.
-    for (attempt in 1..3) {
+    for (attempt in 1..4) {
         try {
             val connection = url.openConnection() as HttpURLConnection
-            connection.connectTimeout = 12000
-            connection.readTimeout = 20000
+            connection.connectTimeout = 15000
+            connection.readTimeout = 25000
             connection.requestMethod = "GET"
             connection.setRequestProperty(
                 "User-Agent",
@@ -877,7 +955,11 @@ private fun readYouTubePage(url: URL): String {
                             throw IllegalStateException("הדף גדול מדי לבדיקה בטוחה")
                         }
                     }
-                    output.toString()
+                    val html = output.toString()
+                    if (!html.contains("ytInitialData")) {
+                        throw java.io.IOException("התקבל דף בלי נתוני שיעורים")
+                    }
+                    html
                 }
             } finally {
                 connection.disconnect()
@@ -887,8 +969,8 @@ private fun readYouTubePage(url: URL): String {
             val message = error.message.orEmpty()
             val retryable = error is java.io.IOException ||
                 message.contains("429") || Regex("שגיאה 5\\d\\d").containsMatchIn(message)
-            if (!retryable || attempt == 3) throw error
-            Thread.sleep(if (attempt == 1) 1000 else 2500)
+            if (!retryable || attempt == 4) throw error
+            Thread.sleep(when (attempt) { 1 -> 2000L; 2 -> 4000L; else -> 7000L })
         }
     }
     throw lastError ?: IllegalStateException("טעינת השיעורים נכשלה")
@@ -1246,7 +1328,7 @@ private fun SettingsScreen(
                 Divider(color = Panel2)
                 Text("הפעלת הרצאות", color = Cream, fontWeight = FontWeight.Medium)
                 ChoiceRow(listOf("וידאו", "אודיו", "בחירה בכל סרטון"), playbackMode, onPlaybackMode)
-                Text("באפשרות אוטומטית הנגן מתאים את האיכות לחיבור ולמכשיר. בחירה ידנית תישמר כהעדפה, אך הנגן עשוי להגביל אותה.", color = Muted, fontSize = 11.sp)
+                Text("הבחירות באמת משנות את הניגון: רגילה עד 360p או אודיו קל, אוטומטית עד 480p, גבוהה האיכות הגבוהה הזמינה. אפשר גם להחליף וידאו/אודיו ואיכות בתוך הנגן עצמו.", color = Muted, fontSize = 11.sp)
             }
         }
         item {
