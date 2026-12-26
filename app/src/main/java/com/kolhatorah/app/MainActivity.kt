@@ -1835,7 +1835,6 @@ private fun SettingsScreen(
     playbackMode: String, onPlaybackMode: (String) -> Unit,
     rabbis: List<Rabbi>, onAddRabbi: () -> Unit, volumePercent: Int, onVolumeChange: (Int) -> Unit, onRemove: (Rabbi) -> Unit
 ) {
-    val sortedVideos = videos.sortedNewestFirst()
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(20.dp),
