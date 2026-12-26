@@ -19,6 +19,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -41,6 +42,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.viewinterop.AndroidView
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.view.Surface
 import android.view.TextureView
@@ -194,6 +196,11 @@ private enum class Tab(val label: String) {
  * is never stopped, so going back to the list keeps the lesson playing in
  * its place in the list.
  */
+private data class StreamCandidate(
+    val url: String,
+    val userAgent: String
+)
+
 private class LessonPlaybackController {
     var video by mutableStateOf<RabbiVideo?>(null)
     var playlist by mutableStateOf<List<RabbiVideo>>(emptyList())
@@ -207,6 +214,11 @@ private class LessonPlaybackController {
     var audioOnly by mutableStateOf(false)
     var chosenQuality by mutableStateOf("אוטומטית")
 
+    private var appContext: Context? = null
+    private var candidates: List<StreamCandidate> = emptyList()
+    private var candidateIndex = 0
+    private var currentVolumePercent = 100
+    private var resumeAfterPrepareMs = 0
     private var mediaPlayer: MediaPlayer? = null
     private var surface: Surface? = null
     private var surfaceTexture: SurfaceTexture? = null
@@ -231,6 +243,7 @@ private class LessonPlaybackController {
     }
 
     fun startLesson(
+        context: Context,
         scope: CoroutineScope,
         newPlaylist: List<RabbiVideo>,
         newVideo: RabbiVideo,
@@ -238,6 +251,7 @@ private class LessonPlaybackController {
         defaultQuality: String,
         volumePercent: Int
     ) {
+        appContext = context.applicationContext
         if (video?.id == newVideo.id && isActive) {
             playlist = newPlaylist
             playlistIndex = newPlaylist.indexOfFirst { it.id == newVideo.id }.coerceAtLeast(0)
@@ -266,6 +280,10 @@ private class LessonPlaybackController {
     private fun load(scope: CoroutineScope, volumePercent: Int, resumeMs: Int) {
         val current = video ?: return
         val generation = ++loadGeneration
+        currentVolumePercent = volumePercent
+        resumeAfterPrepareMs = resumeMs
+        candidates = emptyList()
+        candidateIndex = 0
         loading = true
         error = ""
         streamUrl = ""
@@ -275,43 +293,97 @@ private class LessonPlaybackController {
         runCatching { mediaPlayer?.stop() }
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { fetchDirectStreamUrl(current.id, chosenQuality, audioOnly) }
+                runCatching { fetchDirectStreamCandidates(current.id, chosenQuality, audioOnly) }
             }
             if (generation != loadGeneration) return@launch
-            loading = false
             result.fold(
-                onSuccess = { url ->
-                    streamUrl = url
-                    prepare(url, resumeMs, volumePercent)
+                onSuccess = { found ->
+                    candidates = found
+                    candidateIndex = 0
+                    prepareCandidate(0)
                 },
-                onFailure = { error = friendlyConnectionError(it) }
+                onFailure = {
+                    loading = false
+                    error = friendlyConnectionError(it)
+                }
             )
         }
     }
 
-    private fun prepare(url: String, resumeMs: Int, volumePercent: Int) {
+    private fun prepareCandidate(index: Int) {
+        val candidate = candidates.getOrNull(index)
+        if (candidate == null) {
+            loading = false
+            playing = false
+            error = "הפעלת השיעור נכשלה. נסה שוב, או בחר איכות רגילה."
+            return
+        }
+        candidateIndex = index
+        streamUrl = candidate.url
+        loading = true
+        error = ""
+        val context = appContext
         runCatching {
             val player = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
             player.reset()
-            player.setDataSource(url)
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+            )
+            // YouTube's direct media hosts reject many requests that arrive
+            // without the same identity headers used to obtain the URL.
+            // MediaPlayer used to receive the bare URL only, which surfaced
+            // on the phone as a generic playback failure.
+            val headers = mapOf(
+                "User-Agent" to candidate.userAgent,
+                "Referer" to "https://www.youtube.com/",
+                "Origin" to "https://www.youtube.com",
+                "Accept-Language" to "he-IL,he;q=0.9,en;q=0.8"
+            )
+            if (context != null) {
+                player.setDataSource(context, Uri.parse(candidate.url), headers)
+            } else {
+                player.setDataSource(candidate.url)
+            }
             player.setSurface(surface)
             player.setOnPreparedListener { prepared ->
+                loading = false
                 durationMs = prepared.duration.coerceAtLeast(0)
-                applyVolume(prepared, volumePercent)
-                if (resumeMs > 0) prepared.seekTo(resumeMs)
+                applyVolume(prepared, currentVolumePercent)
+                if (resumeAfterPrepareMs > 0) {
+                    if (android.os.Build.VERSION.SDK_INT >= 26) {
+                        prepared.seekTo(resumeAfterPrepareMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+                    } else {
+                        prepared.seekTo(resumeAfterPrepareMs)
+                    }
+                }
                 prepared.start()
                 playing = true
             }
             player.setOnCompletionListener { playing = false }
-            player.setOnErrorListener { _, _, _ ->
-                error = "הפעלת השיעור נכשלה. נסה שוב."
-                playing = false
+            player.setOnErrorListener { _, what, extra ->
+                // One rejected format or client URL must not fail the whole
+                // lesson: silently move to the next candidate stream.
+                if (candidateIndex + 1 < candidates.size) {
+                    prepareCandidate(candidateIndex + 1)
+                } else {
+                    loading = false
+                    playing = false
+                    error = "הפעלת השיעור נכשלה (קוד $what/$extra). נסה שוב, או בחר איכות רגילה."
+                }
                 true
             }
             player.prepareAsync()
         }.onFailure {
-            error = "הפעלת השיעור נכשלה. נסה שוב."
-            playing = false
+            if (candidateIndex + 1 < candidates.size) {
+                prepareCandidate(candidateIndex + 1)
+            } else {
+                loading = false
+                playing = false
+                error = "הפעלת השיעור נכשלה. נסה שוב, או בחר איכות רגילה."
+            }
         }
     }
 
@@ -353,6 +425,8 @@ private class LessonPlaybackController {
         runCatching { mediaPlayer?.stop() }
         runCatching { mediaPlayer?.reset() }
         video = null
+        candidates = emptyList()
+        candidateIndex = 0
         playlist = emptyList()
         playlistIndex = 0
         streamUrl = ""
@@ -423,6 +497,7 @@ private fun KolHaravApp() {
     fun openPlaylist(playlist: List<RabbiVideo>, video: RabbiVideo, origin: Tab) {
         playerReturnTab = origin
         playback.startLesson(
+            context,
             playbackScope,
             playlist.sortedNewestFirst(),
             video,
@@ -845,114 +920,173 @@ private fun InAppPlayerScreen(
                 CircularProgressIndicator(Modifier.align(Alignment.Center), color = Gold)
             }
         }
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(video.title, color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        var scrubPosition by remember(video.id) { mutableStateOf<Float?>(null) }
+        val effectiveDurationMs = maxOf(playback.durationMs, video.durationSeconds * 1000)
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(video.title, color = Cream, fontSize = 19.sp, fontWeight = FontWeight.Bold)
             Text(
                 if (video.publishedLabel.isBlank()) video.channelName
                 else "${video.channelName} · ${video.publishedLabel}",
-                color = Muted, fontSize = 13.sp
-            )
-            if (playlist.size > 1) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedButton(
-                        onClick = { onSelectVideo(playlistIndex - 1) },
-                        enabled = playlistIndex > 0
-                    ) {
-                        Icon(Icons.Default.SkipPrevious, contentDescription = "שיעור קודם")
-                        Spacer(Modifier.width(4.dp))
-                        Text("שיעור קודם")
-                    }
-                    Text("${playlistIndex + 1} מתוך ${playlist.size}", color = Muted, fontSize = 12.sp)
-                    OutlinedButton(
-                        onClick = { onSelectVideo(playlistIndex + 1) },
-                        enabled = playlistIndex < playlist.lastIndex
-                    ) {
-                        Text("שיעור הבא")
-                        Spacer(Modifier.width(4.dp))
-                        Icon(Icons.Default.SkipNext, contentDescription = "שיעור הבא")
-                    }
-                }
-                Text(
-                    "אפשר גם להחליק ימינה או שמאלה על התמונה למעבר בין שיעורים. חזרה לרשימה לא עוצרת את הניגון, הוא ממשיך במקום השיעור ברשימה.",
-                    color = Muted, fontSize = 11.sp
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(selected = !playback.audioOnly, onClick = {
-                    if (playback.audioOnly) {
-                        playback.audioOnly = false
-                        playback.chosenQuality = videoQuality
-                        onReload()
-                    }
-                }, label = { Text("וידאו") })
-                FilterChip(selected = playback.audioOnly, onClick = {
-                    if (!playback.audioOnly) {
-                        playback.audioOnly = true
-                        playback.chosenQuality = audioQuality
-                        onReload()
-                    }
-                }, label = { Text("אודיו") })
-                listOf("רגילה", "אוטומטית", "גבוהה").forEach { quality ->
-                    FilterChip(selected = playback.chosenQuality == quality, onClick = {
-                        if (playback.chosenQuality != quality) {
-                            playback.chosenQuality = quality
-                            onReload()
-                        }
-                    }, label = { Text(quality, fontSize = 11.sp) })
-                }
-            }
-            Text(
-                if (playback.audioOnly) "מנגן אודיו בלבד באיכות ${playback.chosenQuality}"
-                else "מנגן וידאו באיכות ${playback.chosenQuality}",
-                color = Muted, fontSize = 11.sp
+                color = Muted, fontSize = 14.sp
             )
             if (playback.error.isNotBlank()) {
-                Text(playback.error, color = Color(0xFFE58D83), fontSize = 13.sp)
+                Text(playback.error, color = Color(0xFFE58D83), fontSize = 14.sp)
                 Button(
                     onClick = onReload,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink)
-                ) { Text("נסה שוב") }
+                ) { Text("נסה שוב", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
             }
-            if (playback.durationMs > 0) {
-                Slider(
-                    value = playback.positionMs.toFloat().coerceIn(0f, playback.durationMs.toFloat()),
-                    onValueChange = { value -> playback.seekTo(value.toInt()) },
-                    valueRange = 0f..playback.durationMs.toFloat()
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(formatPlaybackTime(playback.positionMs), color = Muted, fontSize = 12.sp)
-                    Text(formatPlaybackTime(playback.durationMs), color = Muted, fontSize = 12.sp)
-                }
-            }
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = { playback.seekBy(-15000) }) {
-                    Icon(Icons.Default.Replay10, contentDescription = "חזרה 15 שניות", tint = Gold, modifier = Modifier.size(32.dp))
-                }
-                Spacer(Modifier.width(16.dp))
-                Button(
-                    onClick = { playback.toggle() },
-                    colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink),
-                    shape = CircleShape,
-                    modifier = Modifier.size(64.dp),
-                    contentPadding = PaddingValues(0.dp)
+
+            // Clear bottom control panel: drag line, transport arrows and
+            // mode/quality choices are large and separated from the title.
+            Surface(color = Panel, shape = RoundedCornerShape(20.dp)) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        if (playback.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (playback.playing) "השהיה" else "הפעלה",
-                        modifier = Modifier.size(34.dp)
-                    )
-                }
-                Spacer(Modifier.width(16.dp))
-                IconButton(onClick = { playback.seekBy(15000) }) {
-                    Icon(Icons.Default.Forward10, contentDescription = "קדימה 15 שניות", tint = Gold, modifier = Modifier.size(32.dp))
+                    CompositionLocalProvider(
+                        LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr
+                    ) {
+                        Column {
+                            Slider(
+                                value = (scrubPosition ?: playback.positionMs.toFloat())
+                                    .coerceIn(0f, effectiveDurationMs.toFloat().coerceAtLeast(1f)),
+                                onValueChange = { value -> scrubPosition = value },
+                                onValueChangeFinished = {
+                                    scrubPosition?.let { playback.seekTo(it.toInt()) }
+                                    scrubPosition = null
+                                },
+                                valueRange = 0f..effectiveDurationMs.toFloat().coerceAtLeast(1f),
+                                enabled = effectiveDurationMs > 0,
+                                modifier = Modifier.fillMaxWidth().height(48.dp),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Gold,
+                                    activeTrackColor = Gold,
+                                    inactiveTrackColor = Panel2
+                                )
+                            )
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    formatPlaybackTime((scrubPosition ?: playback.positionMs.toFloat()).toInt()),
+                                    color = Cream, fontSize = 14.sp, fontWeight = FontWeight.Bold
+                                )
+                                Text(formatPlaybackTime(effectiveDurationMs), color = Muted, fontSize = 14.sp)
+                            }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = { if (playlistIndex > 0) onSelectVideo(playlistIndex - 1) },
+                                enabled = playlistIndex > 0,
+                                modifier = Modifier.size(56.dp).clip(CircleShape).background(Panel2)
+                            ) {
+                                Icon(
+                                    Icons.Default.SkipPrevious,
+                                    contentDescription = "שיעור קודם",
+                                    tint = if (playlistIndex > 0) Gold else Muted,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { playback.seekBy(-15000) },
+                                modifier = Modifier.size(52.dp)
+                            ) {
+                                Icon(Icons.Default.Replay10, contentDescription = "חזרה 15 שניות", tint = Gold, modifier = Modifier.size(34.dp))
+                            }
+                            Button(
+                                onClick = { playback.toggle() },
+                                colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink),
+                                shape = CircleShape,
+                                modifier = Modifier.size(72.dp),
+                                contentPadding = PaddingValues(0.dp)
+                            ) {
+                                Icon(
+                                    if (playback.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (playback.playing) "השהיה" else "הפעלה",
+                                    modifier = Modifier.size(40.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { playback.seekBy(15000) },
+                                modifier = Modifier.size(52.dp)
+                            ) {
+                                Icon(Icons.Default.Forward10, contentDescription = "קדימה 15 שניות", tint = Gold, modifier = Modifier.size(34.dp))
+                            }
+                            IconButton(
+                                onClick = { if (playlistIndex < playlist.lastIndex) onSelectVideo(playlistIndex + 1) },
+                                enabled = playlistIndex < playlist.lastIndex,
+                                modifier = Modifier.size(56.dp).clip(CircleShape).background(Panel2)
+                            ) {
+                                Icon(
+                                    Icons.Default.SkipNext,
+                                    contentDescription = "שיעור הבא",
+                                    tint = if (playlistIndex < playlist.lastIndex) Gold else Muted,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (playlist.size > 1) {
+                        Text(
+                            "${playlistIndex + 1} מתוך ${playlist.size}",
+                            color = Muted, fontSize = 12.sp,
+                            modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = !playback.audioOnly,
+                            onClick = {
+                                if (playback.audioOnly) {
+                                    playback.audioOnly = false
+                                    playback.chosenQuality = videoQuality
+                                    onReload()
+                                }
+                            },
+                            label = { Text("וידאו", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                            modifier = Modifier.weight(1f).height(48.dp)
+                        )
+                        FilterChip(
+                            selected = playback.audioOnly,
+                            onClick = {
+                                if (!playback.audioOnly) {
+                                    playback.audioOnly = true
+                                    playback.chosenQuality = audioQuality
+                                    onReload()
+                                }
+                            },
+                            label = { Text("אודיו", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                            modifier = Modifier.weight(1f).height(48.dp)
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("רגילה", "אוטומטית", "גבוהה").forEach { quality ->
+                            FilterChip(
+                                selected = playback.chosenQuality == quality,
+                                onClick = {
+                                    if (playback.chosenQuality != quality) {
+                                        playback.chosenQuality = quality
+                                        onReload()
+                                    }
+                                },
+                                label = { Text(quality, fontSize = 14.sp) },
+                                modifier = Modifier.weight(1f).height(44.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -985,33 +1119,46 @@ private fun applyVolume(player: android.media.MediaPlayer, volumePercent: Int) {
     }
 }
 
-/** Picks a playable direct URL out of one player response, or null. */
-private fun pickStreamUrl(streaming: JSONObject, quality: String, audioOnly: Boolean): String? {
+/**
+ * Ordered playable URLs from one player response. The player tries them in
+ * order, so a rejected format falls through to the next instead of failing
+ * the whole lesson.
+ */
+private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Boolean): List<String> {
     val adaptive = streaming.optJSONArray("adaptiveFormats") ?: JSONArray()
     if (audioOnly) {
         val audioFormats = (0 until adaptive.length()).mapNotNull { adaptive.optJSONObject(it) }
             .filter { it.optString("url").isNotBlank() && it.optString("mimeType").startsWith("audio/") }
-            .sortedWith(compareBy({ if (it.optString("mimeType").contains("audio/mp4")) 0 else 1 }, { it.optInt("bitrate") }))
-        val mp4 = audioFormats.filter { it.optString("mimeType").contains("audio/mp4") }
-        val pool = mp4.ifEmpty { audioFormats }
-        val chosen = when (quality) {
-            "גבוהה" -> pool.lastOrNull()
-            "רגילה" -> pool.firstOrNull()
-            else -> pool.getOrNull(pool.size / 2) ?: pool.firstOrNull()
+        // MediaPlayer reliably plays m4a/AAC; webm/opus is only a last resort.
+        val m4a = audioFormats.filter { it.optString("mimeType").contains("audio/mp4") }
+            .sortedBy { it.optInt("bitrate") }
+        val other = audioFormats.filterNot { it.optString("mimeType").contains("audio/mp4") }
+            .sortedBy { it.optInt("bitrate") }
+        val ordered = when (quality) {
+            "גבוהה" -> m4a.reversed() + other.reversed()
+            "רגילה" -> m4a + other
+            else -> {
+                val mid = m4a.getOrNull(m4a.size / 2)
+                (listOfNotNull(mid) + m4a + other)
+            }
         }
-        return chosen?.optString("url")?.takeIf { it.isNotBlank() }
+        return ordered.map { it.optString("url") }.filter { it.isNotBlank() }.distinct()
     }
     val formats = streaming.optJSONArray("formats") ?: JSONArray()
-    val videoFormats = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
+    val progressive = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
         .filter { it.optString("url").isNotBlank() && it.optString("mimeType").contains("video/mp4") }
         .sortedBy { it.optInt("height") }
     val maxHeight = when (quality) { "גבוהה" -> 1080; "רגילה" -> 360; else -> 480 }
-    val chosen = videoFormats.lastOrNull { it.optInt("height") in 1..maxHeight }
-        ?: videoFormats.firstOrNull()
-    if (chosen != null && quality != "גבוהה") return chosen.optString("url")
-    // iOS answers with a signed HLS manifest instead of progressive files.
-    streaming.optString("hlsManifestUrl").takeIf { it.isNotBlank() }?.let { return it }
-    return chosen?.optString("url")?.takeIf { it.isNotBlank() }
+    val atOrBelow = progressive.filter { it.optInt("height") in 1..maxHeight }.reversed()
+    val above = progressive.filter { it.optInt("height") > maxHeight }
+    val hls = streaming.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
+    val ordered = if (quality == "גבוהה") {
+        // Signed HLS is the only high-quality route some clients offer.
+        listOfNotNull(hls) + atOrBelow.map { it.optString("url") } + above.map { it.optString("url") }
+    } else {
+        atOrBelow.map { it.optString("url") } + above.map { it.optString("url") } + listOfNotNull(hls)
+    }
+    return ordered.filter { it.isNotBlank() }.distinct()
 }
 
 /** Visitor id from YouTube's public home page, like a normal browser session. */
@@ -1035,7 +1182,7 @@ private fun fetchVisitorData(): String = runCatching {
     }
 }.getOrDefault("")
 
-private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומטית", audioOnly: Boolean = false): String {
+private fun fetchDirectStreamCandidates(videoId: String, quality: String = "אוטומטית", audioOnly: Boolean = false): List<StreamCandidate> {
     // Current client identities. The numeric client id headers are required:
     // without them YouTube answers with no streamingData at all, which the
     // app used to surface as "אין נתוני הפעלה".
@@ -1063,6 +1210,8 @@ private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומ�
     var visitorData = fetchVisitorData()
     var lastError: Exception? = null
     var playabilityReason = ""
+    val collected = mutableListOf<StreamCandidate>()
+    var successfulClients = 0
     for (pass in 1..2) {
     if (pass == 2) {
         // Bot block on every client: wait briefly and retry once with a
@@ -1140,7 +1289,18 @@ private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומ�
             }
             val streaming = playerResponse.optJSONObject("streamingData")
             if (streaming != null) {
-                pickStreamUrl(streaming, quality, audioOnly)?.let { return it }
+                val urls = pickStreamUrls(streaming, quality, audioOnly)
+                if (urls.isNotEmpty()) {
+                    successfulClients++
+                    urls.forEach { url ->
+                        if (collected.none { it.url == url }) {
+                            collected += StreamCandidate(url, clientSpec.userAgent)
+                        }
+                    }
+                    // Two independent clients are enough fallback without
+                    // making weak reception wait for every identity.
+                    if (successfulClients >= 2 || collected.size >= 6) return collected
+                }
             }
             // No usable stream from this client: try the next identity
             // instead of failing the whole lesson.
@@ -1152,6 +1312,7 @@ private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומ�
             lastError = error
         }
     }
+    if (collected.isNotEmpty()) return collected
     val botBlocked = playabilityReason.contains("Sign in", true) ||
         playabilityReason.contains("bot", true)
     if (!botBlocked) break
@@ -1162,7 +1323,15 @@ private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומ�
         val embedded = extractJsonAfterMarker(page, "ytInitialPlayerResponse")
         val streaming = embedded?.optJSONObject("streamingData")
         if (streaming != null) {
-            pickStreamUrl(streaming, quality, audioOnly)?.let { return it }
+            val urls = pickStreamUrls(streaming, quality, audioOnly)
+            if (urls.isNotEmpty()) {
+                return urls.map { url ->
+                    StreamCandidate(
+                        url,
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    )
+                }
+            }
         }
         val reason = embedded?.optJSONObject("playabilityStatus")?.optString("reason").orEmpty()
         if (reason.isNotBlank()) playabilityReason = reason
