@@ -223,6 +223,9 @@ private class LessonPlaybackController {
     private var surface: Surface? = null
     private var surfaceTexture: SurfaceTexture? = null
     private var loadGeneration = 0
+    private var prepared = false
+    private var candidateAttempts = 0
+    private var prepareStartedAtMs = 0L
 
     val isActive: Boolean get() = video != null && (loading || streamUrl.isNotBlank() || error.isNotBlank())
 
@@ -273,7 +276,9 @@ private class LessonPlaybackController {
     }
 
     fun reload(scope: CoroutineScope, volumePercent: Int) {
-        val resume = runCatching { mediaPlayer?.currentPosition }.getOrNull() ?: positionMs
+        val resume = if (prepared) {
+            runCatching { mediaPlayer?.currentPosition }.getOrNull() ?: positionMs
+        } else positionMs
         load(scope, volumePercent, resumeMs = resume)
     }
 
@@ -288,6 +293,8 @@ private class LessonPlaybackController {
         error = ""
         streamUrl = ""
         playing = false
+        prepared = false
+        candidateAttempts = 0
         positionMs = resumeMs
         durationMs = 0
         runCatching { mediaPlayer?.stop() }
@@ -310,7 +317,10 @@ private class LessonPlaybackController {
         }
     }
 
-    private fun prepareCandidate(index: Int) {
+    private fun prepareCandidate(index: Int, attempt: Int = 0) {
+        candidateAttempts = attempt
+        prepared = false
+        prepareStartedAtMs = android.os.SystemClock.elapsedRealtime()
         val candidate = candidates.getOrNull(index)
         if (candidate == null) {
             loading = false
@@ -348,35 +358,69 @@ private class LessonPlaybackController {
                 player.setDataSource(candidate.url)
             }
             player.setSurface(surface)
-            player.setOnPreparedListener { prepared ->
+            player.setOnPreparedListener { preparedPlayer ->
+                prepared = true
                 loading = false
-                durationMs = prepared.duration.coerceAtLeast(0)
-                applyVolume(prepared, currentVolumePercent)
+                durationMs = preparedPlayer.duration.coerceAtLeast(0)
+                applyVolume(preparedPlayer, currentVolumePercent)
                 if (resumeAfterPrepareMs > 0) {
                     if (android.os.Build.VERSION.SDK_INT >= 26) {
-                        prepared.seekTo(resumeAfterPrepareMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+                        preparedPlayer.seekTo(resumeAfterPrepareMs.toLong(), MediaPlayer.SEEK_CLOSEST)
                     } else {
-                        prepared.seekTo(resumeAfterPrepareMs)
+                        preparedPlayer.seekTo(resumeAfterPrepareMs)
                     }
                 }
-                prepared.start()
+                preparedPlayer.start()
                 playing = true
             }
             player.setOnCompletionListener { playing = false }
-            player.setOnErrorListener { _, what, extra ->
-                // One rejected format or client URL must not fail the whole
-                // lesson: silently move to the next candidate stream.
-                if (candidateIndex + 1 < candidates.size) {
-                    prepareCandidate(candidateIndex + 1)
-                } else {
-                    loading = false
-                    playing = false
-                    error = "הפעלת השיעור נכשלה (קוד $what/$extra). נסה שוב, או בחר איכות רגילה."
+            player.setOnInfoListener { _, what, _ ->
+                when (what) {
+                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> loading = true
+                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> if (prepared) loading = false
                 }
                 true
             }
+            player.setOnErrorListener { _, what, extra ->
+                // -38/0 is Android's undocumented invalid-state error, not a
+                // reception code. It commonly fires when a surface is
+                // detached or a getter is called while preparing. If the
+                // lesson already prepared, ignore it instead of killing
+                // playback; before prepare, retry the same stream patiently
+                // (weak reception) before moving to the next candidate.
+                if (what == -38 && prepared) {
+                    true
+                } else if (candidateAttempts < 2) {
+                    val delayMs = if (candidateAttempts == 0) 3000L else 7000L
+                    loading = true
+                    error = ""
+                    val retryGeneration = loadGeneration
+                    val retryIndex = candidateIndex
+                    val retryAttempt = candidateAttempts + 1
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        if (!prepared && loading && retryGeneration == loadGeneration && retryIndex == candidateIndex) {
+                            prepareCandidate(retryIndex, retryAttempt)
+                        }
+                    }, delayMs)
+                    true
+                } else if (candidateIndex + 1 < candidates.size) {
+                    prepareCandidate(candidateIndex + 1)
+                    true
+                } else {
+                    loading = false
+                    playing = false
+                    prepared = false
+                    error = if (what == -38) {
+                        "ההפעלה לא התחילה, כנראה בגלל קליטה חלשה או חסימה זמנית. נסה שוב, או בחר איכות נמוכה או אודיו."
+                    } else {
+                        "הפעלת השיעור נכשלה (קוד $what/$extra). נסה שוב, או בחר איכות נמוכה או אודיו."
+                    }
+                    true
+                }
+            }
             player.prepareAsync()
         }.onFailure {
+            prepared = false
             if (candidateIndex + 1 < candidates.size) {
                 prepareCandidate(candidateIndex + 1)
             } else {
@@ -388,6 +432,7 @@ private class LessonPlaybackController {
     }
 
     fun toggle() {
+        if (!prepared) return
         val player = mediaPlayer ?: return
         runCatching {
             if (player.isPlaying) {
@@ -402,16 +447,19 @@ private class LessonPlaybackController {
 
     fun seekTo(targetMs: Int) {
         val target = targetMs.coerceAtLeast(0)
-        runCatching { mediaPlayer?.seekTo(target) }
+        if (prepared) runCatching { mediaPlayer?.seekTo(target) }
         positionMs = target
     }
 
     fun seekBy(deltaMs: Int) {
-        val current = runCatching { mediaPlayer?.currentPosition }.getOrNull() ?: positionMs
+        val current = if (prepared) {
+            runCatching { mediaPlayer?.currentPosition }.getOrNull() ?: positionMs
+        } else positionMs
         seekTo(current + deltaMs)
     }
 
     fun refreshPosition() {
+        if (!prepared) return
         val player = mediaPlayer ?: return
         runCatching {
             positionMs = player.currentPosition
@@ -433,6 +481,7 @@ private class LessonPlaybackController {
         error = ""
         playing = false
         loading = false
+        prepared = false
         positionMs = 0
         durationMs = 0
     }
@@ -1073,7 +1122,7 @@ private fun InAppPlayerScreen(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf("רגילה", "אוטומטית", "גבוהה").forEach { quality ->
+                        listOf("נמוכה", "רגילה", "אוטומטית", "גבוהה").forEach { quality ->
                             FilterChip(
                                 selected = playback.chosenQuality == quality,
                                 onClick = {
@@ -1136,11 +1185,9 @@ private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Bo
             .sortedBy { it.optInt("bitrate") }
         val ordered = when (quality) {
             "גבוהה" -> m4a.reversed() + other.reversed()
-            "רגילה" -> m4a + other
-            else -> {
-                val mid = m4a.getOrNull(m4a.size / 2)
-                (listOfNotNull(mid) + m4a + other)
-            }
+            // Regular, low and automatic all start from the lightest audio
+            // stream so weak reception can actually begin playback.
+            else -> m4a + other
         }
         return ordered.map { it.optString("url") }.filter { it.isNotBlank() }.distinct()
     }
@@ -1148,7 +1195,13 @@ private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Bo
     val progressive = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
         .filter { it.optString("url").isNotBlank() && it.optString("mimeType").contains("video/mp4") }
         .sortedBy { it.optInt("height") }
-    val maxHeight = when (quality) { "גבוהה" -> 1080; "רגילה" -> 360; else -> 480 }
+    val maxHeight = when (quality) {
+        "גבוהה" -> 1080
+        "נמוכה" -> 240
+        // Automatic starts light (360p) for weak reception; higher formats
+        // remain only as later fallbacks, never before the light ones.
+        else -> 360
+    }
     val atOrBelow = progressive.filter { it.optInt("height") in 1..maxHeight }.reversed()
     val above = progressive.filter { it.optInt("height") > maxHeight }
     val hls = streaming.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
@@ -1164,8 +1217,8 @@ private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Bo
 /** Visitor id from YouTube's public home page, like a normal browser session. */
 private fun fetchVisitorData(): String = runCatching {
     val connection = URL("https://www.youtube.com/?hl=he&gl=IL").openConnection() as HttpURLConnection
-    connection.connectTimeout = 10000
-    connection.readTimeout = 15000
+    connection.connectTimeout = 15000
+    connection.readTimeout = 25000
     connection.requestMethod = "GET"
     connection.setRequestProperty(
         "User-Agent",
@@ -1257,8 +1310,8 @@ private fun fetchDirectStreamCandidates(videoId: String, quality: String = "או
                 .toString()
             val connection = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .openConnection() as HttpURLConnection
-            connection.connectTimeout = 10000
-            connection.readTimeout = 20000
+            connection.connectTimeout = 15000
+            connection.readTimeout = 30000
             connection.requestMethod = "POST"
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
@@ -2022,14 +2075,14 @@ private fun SettingsScreen(
         }
         item {
             SettingsSection("איכות הפעלה", "ברירת מחדל: אוטומטית · ניתן לשנות בכל עת") {
-                ChoiceRow(listOf("אוטומטית", "רגילה", "גבוהה"), videoQuality, onVideoQuality)
+                ChoiceRow(listOf("נמוכה", "אוטומטית", "רגילה", "גבוהה"), videoQuality, onVideoQuality)
                 Divider(color = Panel2)
                 Text("איכות שמע", color = Cream, fontWeight = FontWeight.Medium)
-                ChoiceRow(listOf("אוטומטית", "רגילה", "גבוהה"), audioQuality, onAudioQuality)
+                ChoiceRow(listOf("נמוכה", "אוטומטית", "רגילה", "גבוהה"), audioQuality, onAudioQuality)
                 Divider(color = Panel2)
                 Text("הפעלת הרצאות", color = Cream, fontWeight = FontWeight.Medium)
                 ChoiceRow(listOf("וידאו", "אודיו", "בחירה בכל סרטון"), playbackMode, onPlaybackMode)
-                Text("הבחירות באמת משנות את הניגון: רגילה עד 360p או אודיו קל, אוטומטית עד 480p, גבוהה האיכות הגבוהה הזמינה. אפשר גם להחליף וידאו/אודיו ואיכות בתוך הנגן עצמו.", color = Muted, fontSize = 11.sp)
+                Text("הבחירות באמת משנות את הניגון: נמוכה עד 240p, רגילה ואוטומטית מתחילות ב־360p או אודיו קל, גבוהה האיכות הגבוהה הזמינה. אפשר גם להחליף וידאו/אודיו ואיכות בתוך הנגן עצמו.", color = Muted, fontSize = 11.sp)
             }
         }
         item {
