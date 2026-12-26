@@ -616,89 +616,153 @@ private fun applyVolume(player: android.media.MediaPlayer, volumePercent: Int) {
     }
 }
 
+/** Picks a playable direct URL out of one player response, or null. */
+private fun pickStreamUrl(streaming: JSONObject, quality: String, audioOnly: Boolean): String? {
+    val adaptive = streaming.optJSONArray("adaptiveFormats") ?: JSONArray()
+    if (audioOnly) {
+        val audioFormats = (0 until adaptive.length()).mapNotNull { adaptive.optJSONObject(it) }
+            .filter { it.optString("url").isNotBlank() && it.optString("mimeType").startsWith("audio/") }
+            .sortedWith(compareBy({ if (it.optString("mimeType").contains("audio/mp4")) 0 else 1 }, { it.optInt("bitrate") }))
+        val mp4 = audioFormats.filter { it.optString("mimeType").contains("audio/mp4") }
+        val pool = mp4.ifEmpty { audioFormats }
+        val chosen = when (quality) {
+            "גבוהה" -> pool.lastOrNull()
+            "רגילה" -> pool.firstOrNull()
+            else -> pool.getOrNull(pool.size / 2) ?: pool.firstOrNull()
+        }
+        return chosen?.optString("url")?.takeIf { it.isNotBlank() }
+    }
+    val formats = streaming.optJSONArray("formats") ?: JSONArray()
+    val videoFormats = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
+        .filter { it.optString("url").isNotBlank() && it.optString("mimeType").contains("video/mp4") }
+        .sortedBy { it.optInt("height") }
+    val maxHeight = when (quality) { "גבוהה" -> 1080; "רגילה" -> 360; else -> 480 }
+    val chosen = videoFormats.lastOrNull { it.optInt("height") in 1..maxHeight }
+        ?: videoFormats.firstOrNull()
+    if (chosen != null && quality != "גבוהה") return chosen.optString("url")
+    // iOS answers with a signed HLS manifest instead of progressive files.
+    streaming.optString("hlsManifestUrl").takeIf { it.isNotBlank() }?.let { return it }
+    return chosen?.optString("url")?.takeIf { it.isNotBlank() }
+}
+
 private fun fetchDirectStreamUrl(videoId: String, quality: String = "אוטומטית", audioOnly: Boolean = false): String {
+    // Current client identities. The numeric client id headers are required:
+    // without them YouTube answers with no streamingData at all, which the
+    // app used to surface as "אין נתוני הפעלה".
+    data class PlayerClient(val name: String, val id: Int, val version: String, val userAgent: String)
     val clients = listOf(
-        Triple(
-            "ANDROID", "20.10.38",
-            "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
-        ),
-        Triple(
-            "ANDROID_VR", "1.65.10",
-            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-        )
+        PlayerClient("ANDROID_VR", 28, "1.65.10",
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
+        PlayerClient("IOS", 5, "20.49.6",
+            "com.google.ios.youtube/20.49.6 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X;)"),
+        PlayerClient("ANDROID", 3, "21.02.35",
+            "com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip"),
+        PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", 85, "2.0",
+            "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36")
     )
     var lastError: Exception? = null
-    for ((clientName, clientVersion, userAgent) in clients) {
+    var playabilityReason = ""
+    for (clientSpec in clients) {
         try {
             val client = JSONObject()
-                .put("clientName", clientName)
-                .put("clientVersion", clientVersion)
+                .put("clientName", clientSpec.name)
+                .put("clientVersion", clientSpec.version)
                 .put("hl", "he")
                 .put("gl", "IL")
-            if (clientName == "ANDROID") client.put("androidSdkVersion", 30)
-            if (clientName == "ANDROID_VR") {
-                client.put("deviceMake", "Oculus")
-                client.put("deviceModel", "Quest 3")
-                client.put("androidSdkVersion", 32)
-                client.put("osName", "Android")
-                client.put("osVersion", "12L")
+            when (clientSpec.name) {
+                "ANDROID" -> client.put("androidSdkVersion", 30)
+                "ANDROID_VR" -> {
+                    client.put("deviceMake", "Oculus")
+                    client.put("deviceModel", "Quest 3")
+                    client.put("androidSdkVersion", 32)
+                    client.put("osName", "Android")
+                    client.put("osVersion", "12L")
+                }
+                "IOS" -> {
+                    client.put("deviceMake", "Apple")
+                    client.put("deviceModel", "iPhone16,2")
+                    client.put("osName", "iOS")
+                    client.put("osVersion", "18.5")
+                }
             }
             val body = JSONObject()
-                .put("context", JSONObject().put("client", client))
+                .put("context", JSONObject()
+                    .put("client", client)
+                    .put("user", JSONObject().put("lockedSafetyMode", false))
+                    .put("request", JSONObject().put("useSsl", true)))
                 .put("videoId", videoId)
+                .put("racyCheckOk", true)
+                .put("contentCheckOk", true)
+                .put("playbackContext", JSONObject().put("contentPlaybackContext",
+                    JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
+                        .put("referer", "https://www.youtube.com/watch?v=$videoId")))
                 .toString()
             val connection = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .openConnection() as HttpURLConnection
             connection.connectTimeout = 10000
-            connection.readTimeout = 15000
+            connection.readTimeout = 20000
             connection.requestMethod = "POST"
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
-            connection.setRequestProperty("User-Agent", userAgent)
+            connection.setRequestProperty("User-Agent", clientSpec.userAgent)
+            connection.setRequestProperty("X-YouTube-Client-Name", clientSpec.id.toString())
+            connection.setRequestProperty("X-YouTube-Client-Version", clientSpec.version)
+            connection.setRequestProperty("Origin", "https://www.youtube.com")
+            connection.setRequestProperty("Referer", "https://www.youtube.com/watch?v=$videoId")
             val response = try {
                 connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                if (connection.responseCode !in 200..299) {
-                    throw IllegalStateException("HTTP ${connection.responseCode}")
-                }
-                connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val code = connection.responseCode
+                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                if (code !in 200..299) throw IllegalStateException("HTTP $code")
+                text
             } finally {
                 connection.disconnect()
             }
-            val streaming = JSONObject(response).optJSONObject("streamingData")
-                ?: throw IllegalStateException("אין נתוני הפעלה")
-            if (audioOnly) {
-                val adaptive = streaming.optJSONArray("adaptiveFormats") ?: JSONArray()
-                val audioFormats = (0 until adaptive.length()).mapNotNull { adaptive.optJSONObject(it) }
-                    .filter {
-                        it.optString("url").isNotBlank() &&
-                            it.optString("mimeType").contains("audio/mp4")
-                    }
-                    .sortedBy { it.optInt("bitrate") }
-                val chosen = when (quality) {
-                    "גבוהה" -> audioFormats.lastOrNull()
-                    "רגילה" -> audioFormats.firstOrNull()
-                    else -> audioFormats.getOrNull(audioFormats.size / 2) ?: audioFormats.firstOrNull()
-                }
-                if (chosen != null) return chosen.optString("url")
-                throw IllegalStateException("לא נמצא קובץ אודיו ישיר")
+            val playerResponse = JSONObject(response)
+            val playability = playerResponse.optJSONObject("playabilityStatus")
+            val status = playability?.optString("status").orEmpty()
+            if (status.isNotBlank() && status != "OK") {
+                playabilityReason = playability?.optString("reason").orEmpty()
+                    .ifBlank { status }
             }
-            val formats = streaming.optJSONArray("formats") ?: JSONArray()
-            val videoFormats = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
-                .filter {
-                    it.optString("url").isNotBlank() &&
-                        it.optString("mimeType").contains("video/mp4")
-                }
-                .sortedBy { it.optInt("height") }
-            val maxHeight = when (quality) { "גבוהה" -> 1080; "רגילה" -> 360; else -> 480 }
-            val chosen = videoFormats.lastOrNull { it.optInt("height") in 1..maxHeight }
-                ?: videoFormats.firstOrNull()
-            if (chosen != null) return chosen.optString("url")
-            throw IllegalStateException("לא נמצא קובץ וידאו ישיר")
+            val streaming = playerResponse.optJSONObject("streamingData")
+            if (streaming != null) {
+                pickStreamUrl(streaming, quality, audioOnly)?.let { return it }
+            }
+            // No usable stream from this client: try the next identity
+            // instead of failing the whole lesson.
+            lastError = IllegalStateException(
+                if (playabilityReason.isNotBlank()) "אין נתוני הפעלה: $playabilityReason"
+                else "אין נתוני הפעלה"
+            )
         } catch (error: Exception) {
             lastError = error
         }
     }
-    throw lastError ?: IllegalStateException("טעינת השיעור נכשלה")
+    // Last resort: the public watch page embeds a player response.
+    try {
+        val page = readYouTubePage(URL("https://www.youtube.com/watch?v=$videoId&hl=he&gl=IL"))
+        val embedded = extractJsonAfterMarker(page, "ytInitialPlayerResponse")
+        val streaming = embedded?.optJSONObject("streamingData")
+        if (streaming != null) {
+            pickStreamUrl(streaming, quality, audioOnly)?.let { return it }
+        }
+        val reason = embedded?.optJSONObject("playabilityStatus")?.optString("reason").orEmpty()
+        if (reason.isNotBlank()) playabilityReason = reason
+    } catch (error: Exception) {
+        if (lastError == null) lastError = error
+    }
+    throw IllegalStateException(
+        when {
+            playabilityReason.contains("Sign in", true) || playabilityReason.contains("bot", true) ->
+                "יוטיוב חסם זמנית את ההפעלה מהמכשיר. זו לא בעיית קליטה, נסה שוב בעוד כמה דקות."
+            playabilityReason.isNotBlank() ->
+                "השיעור לא זמין להפעלה כרגע: $playabilityReason"
+            else -> lastError?.message?.takeIf { it.isNotBlank() }
+                ?: "טעינת השיעור נכשלה. נסה שוב."
+        }
+    )
 }
 
 @Composable
@@ -923,6 +987,7 @@ private fun friendlyConnectionError(error: Throwable): String = when (error) {
         when {
             message.contains("429") -> "יוטיוב הגביל זמנית את הבקשות מהמכשיר. זו לא בעיית קליטה, נסה שוב בעוד כמה דקות."
             message.contains("403") -> "יוטיוב חסם זמנית את הבקשה מהמכשיר. זו לא בעיית קליטה, נסה שוב בעוד כמה דקות."
+            message.contains("אין נתוני הפעלה") -> "יוטיוב לא החזיר נתוני הפעלה לשיעור הזה. נסה שוב, ואם זה חוזר נסה שיעור אחר."
             message.isNotBlank() -> "טעינת השיעורים נכשלה: $message"
             else -> "טעינת השיעורים נכשלה. נסה שוב."
         }
@@ -991,8 +1056,11 @@ private fun extractYouTubeMetaContent(html: String, property: String): String? {
         .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
 }
 
-private fun extractYtInitialData(html: String): JSONObject? {
-    val marker = html.indexOf("ytInitialData")
+private fun extractYtInitialData(html: String): JSONObject? =
+    extractJsonAfterMarker(html, "ytInitialData")
+
+private fun extractJsonAfterMarker(html: String, markerName: String): JSONObject? {
+    val marker = html.indexOf(markerName)
     if (marker < 0) return null
     val start = html.indexOf('{', marker)
     if (start < 0) return null
@@ -1205,6 +1273,26 @@ private fun collectSearchVideos(root: JSONObject, rabbiName: String): List<Rabbi
     fun walk(value: Any?) {
         when (value) {
             is JSONObject -> {
+                value.optJSONObject("lockupViewModel")?.let { lockup ->
+                    val id = lockup.optString("contentId")
+                    val type = lockup.optString("contentType")
+                    val metadata = lockup.optJSONObject("metadata")
+                        ?.optJSONObject("lockupMetadataViewModel")
+                    val title = textOf(metadata?.optJSONObject("title"))
+                    val durationText = Regex("\\d+:\\d{2}(:\\d{2})?")
+                        .find(lockup.toString())?.value.orEmpty()
+                    val duration = parseDuration(durationText)
+                    if (id.isNotBlank() && title.isNotBlank() && duration > 0 &&
+                        hasHebrewTitle(title) && matchesRabbiName(title, "", rabbiName) &&
+                        (type.isBlank() || type.contains("VIDEO"))
+                    ) {
+                        found.putIfAbsent(
+                            id,
+                            RabbiVideo(id, title, rabbiName, duration,
+                                "https://i.ytimg.com/vi/$id/hqdefault.jpg")
+                        )
+                    }
+                }
                 value.optJSONObject("videoRenderer")?.let { video ->
                     val id = video.optString("videoId")
                     val title = textOf(video.optJSONObject("title"))
