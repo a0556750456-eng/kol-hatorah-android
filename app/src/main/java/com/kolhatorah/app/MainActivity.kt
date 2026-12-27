@@ -54,6 +54,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -256,6 +257,7 @@ private class LessonPlaybackController {
     var bufferTargetMs by mutableIntStateOf(0)
     var audioOnly by mutableStateOf(false)
     var chosenQuality by mutableStateOf("אוטומטית")
+    var videoAspectRatio by mutableFloatStateOf(16f / 9f)
 
     private var appContext: Context? = null
     private var candidates: List<StreamCandidate> = emptyList()
@@ -344,6 +346,7 @@ private class LessonPlaybackController {
         durationMs = 0
         bufferedPositionMs = resumeMs
         bufferTargetMs = bufferForPlaybackMs()
+        videoAspectRatio = 16f / 9f
         runCatching { exoPlayer?.stop() }
         runCatching { exoPlayer?.clearMediaItems() }
         scope.launch {
@@ -443,6 +446,15 @@ private class LessonPlaybackController {
                 true
             )
             applyVolume(player, currentVolumePercent)
+            // HLS renditions can include YouTube auto-dubs with no
+            // DEFAULT flag. Prefer the Hebrew main/original track so
+            // ExoPlayer never falls back to an English dub.
+            runCatching {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setPreferredAudioLanguage("he")
+                    .setPreferredAudioRoleFlags(C.ROLE_FLAG_MAIN)
+                    .build()
+            }
             player.setVideoSurface(surface)
 
             // YouTube's direct media hosts reject many requests that
@@ -462,8 +474,14 @@ private class LessonPlaybackController {
                 .setReadTimeoutMs(30_000)
                 .setAllowCrossProtocolRedirects(true)
             val lessonId = video?.id.orEmpty()
-            val itag = Uri.parse(candidate.url).getQueryParameter("itag") ?: index.toString()
-            val cacheKey = "$lessonId|${if (audioOnly) "audio" else "video"}|$chosenQuality|$itag"
+            val candidateUri = Uri.parse(candidate.url)
+            val itag = candidateUri.getQueryParameter("itag") ?: index.toString()
+            // In audio-only mode the candidate itself is the audio
+            // track, and original/dubbed tracks share an itag. The
+            // xtags value separates them in the cache as well.
+            val candidateTrackTag = candidateUri.getQueryParameter("xtags")
+                ?.replace(Regex("[^A-Za-z0-9._=-]"), "_") ?: "original"
+            val cacheKey = "$lessonId|${if (audioOnly) "audio" else "video"}|$chosenQuality|$itag|$candidateTrackTag"
             val cacheFactory = CacheDataSource.Factory()
                 .setCache(LessonMediaCache.get(context))
                 .setUpstreamDataSourceFactory(httpFactory)
@@ -492,11 +510,18 @@ private class LessonPlaybackController {
             // the rare ones with a combined progressive file. The
             // audio half gets its own cache key via its itag.
             val mediaSource = if (candidate.audioUrl.isNotBlank()) {
-                val audioItag = Uri.parse(candidate.audioUrl).getQueryParameter("itag") ?: "audio"
+                val audioUri = Uri.parse(candidate.audioUrl)
+                val audioItag = audioUri.getQueryParameter("itag") ?: "audio"
+                // Original and dubbed tracks share the same itag; the
+                // xtags parameter is what tells them apart. Including
+                // it prevents a cached English dub from being reused
+                // after the original Hebrew track is selected.
+                val audioTrackTag = audioUri.getQueryParameter("xtags")
+                    ?.replace(Regex("[^A-Za-z0-9._=-]"), "_") ?: "original"
                 val audioCacheFactory = CacheDataSource.Factory()
                     .setCache(LessonMediaCache.get(context))
                     .setUpstreamDataSourceFactory(httpFactory)
-                    .setCacheKeyFactory(CacheKeyFactory { "$cacheKey|audio|$audioItag" })
+                    .setCacheKeyFactory(CacheKeyFactory { "$cacheKey|audio|$audioItag|$audioTrackTag" })
                     .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
                 MergingMediaSource(
                     videoSource,
@@ -506,6 +531,16 @@ private class LessonPlaybackController {
             } else videoSource
 
             player.addListener(object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        val ratio = videoSize.width.toFloat() *
+                            videoSize.pixelWidthHeightRatio / videoSize.height.toFloat()
+                        if (ratio.isFinite() && ratio > 0f) {
+                            videoAspectRatio = ratio.coerceIn(0.25f, 4f)
+                        }
+                    }
+                }
+
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     when (playbackState) {
                         Player.STATE_BUFFERING -> loading = true
@@ -670,6 +705,7 @@ private class LessonPlaybackController {
         durationMs = 0
         bufferedPositionMs = 0
         bufferTargetMs = 0
+        videoAspectRatio = 16f / 9f
     }
 
     fun release() {
@@ -684,9 +720,18 @@ private class LessonPlaybackController {
 
 @Composable
 private fun PlayerSurface(controller: LessonPlaybackController, modifier: Modifier = Modifier) {
-    AndroidView(
-        modifier = modifier,
-        factory = { context ->
+    // Letterbox the real video aspect ratio inside the 16:9 stage.
+    // A TextureView filling the stage stretched 4:3, vertical and
+    // other non-16:9 lessons; sizing it to fit preserves proportions
+    // with black bars instead of distortion.
+    BoxWithConstraints(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
+        val ratio = controller.videoAspectRatio.coerceIn(0.25f, 4f)
+        val containerRatio = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 16f / 9f
+        val fittedWidth = if (ratio >= containerRatio) maxWidth else maxHeight * ratio
+        val fittedHeight = if (ratio >= containerRatio) maxWidth / ratio else maxHeight
+        AndroidView(
+            modifier = Modifier.size(fittedWidth, fittedHeight),
+            factory = { context ->
             TextureView(context).apply {
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
@@ -702,10 +747,11 @@ private fun PlayerSurface(controller: LessonPlaybackController, modifier: Modifi
                 if (isAvailable) surfaceTexture?.let { controller.attachTexture(it) }
             }
         },
-        update = { view ->
-            if (view.isAvailable) view.surfaceTexture?.let { controller.attachTexture(it) }
-        }
-    )
+            update = { view ->
+                if (view.isAvailable) view.surfaceTexture?.let { controller.attachTexture(it) }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1094,8 +1140,8 @@ private fun LessonThumbnail(url: String, modifier: Modifier = Modifier) {
         Image(
             bitmap = image.asImageBitmap(),
             contentDescription = "תמונת השיעור",
-            modifier = modifier,
-            contentScale = ContentScale.Crop
+            modifier = modifier.background(Color.Black),
+            contentScale = ContentScale.Fit
         )
     } else {
         Box(modifier.background(Panel2), contentAlignment = Alignment.Center) {
@@ -1386,6 +1432,80 @@ private fun applyVolume(player: ExoPlayer, volumePercent: Int) {
  * order, so a rejected format falls through to the next instead of failing
  * the whole lesson.
  */
+
+/**
+ * YouTube auto-dubbed lessons carry one adaptive audio file per
+ * language, all with the same itags. Picking simply the lightest m4a
+ * therefore chose whichever dub sorted first, often English.
+ * The original track is identified by audioTrack metadata:
+ * displayName contains "original" (localized), audioIsDefault marks
+ * the default rendition, the id starts with the language code, and
+ * the stream URL xtags parameter says acont=dubbed for dubs.
+ * Only original/Hebrew audio is ever offered when it can be told
+ * apart; dubbed tracks are excluded entirely, not just deprioritized.
+ */
+private fun audioTrackInfo(format: JSONObject): Triple<String, String, Boolean> {
+    val track = format.optJSONObject("audioTrack")
+    val displayName = track?.optString("displayName").orEmpty()
+    val id = track?.optString("id").orEmpty()
+    val isDefault = track?.optBoolean("audioIsDefault", false) ?: false
+    return Triple(displayName, id, isDefault)
+}
+
+private fun isDubbedAudioFormat(format: JSONObject): Boolean {
+    val (displayName, _, _) = audioTrackInfo(format)
+    val name = displayName.lowercase()
+    val url = format.optString("url").lowercase()
+    return name.contains("dubbed") || name.contains("דיבוב") ||
+        name.contains("מדובב") || url.contains("acont%3ddubbed") ||
+        url.contains("acont=dubbed")
+}
+
+private fun isOriginalAudioFormat(format: JSONObject): Boolean {
+    val (displayName, _, _) = audioTrackInfo(format)
+    val name = displayName.lowercase()
+    val url = format.optString("url").lowercase()
+    return name.contains("original") || name.contains("מקורי") ||
+        name.contains("מקורית") || url.contains("acont%3doriginal") ||
+        url.contains("acont=original")
+}
+
+private fun isHebrewAudioFormat(format: JSONObject): Boolean {
+    val (displayName, id, _) = audioTrackInfo(format)
+    val language = id.substringBefore('.').lowercase()
+    val name = displayName.lowercase()
+    val url = format.optString("url").lowercase()
+    return language == "he" || language == "iw" ||
+        language.startsWith("he-") || language.startsWith("iw-") ||
+        name.contains("עברית") || name.contains("hebrew") ||
+        url.contains("lang%3dhe") || url.contains("lang=he") ||
+        url.contains("lang%3diw") || url.contains("lang=iw")
+}
+
+private fun originalHebrewAudioFormats(audioFormats: List<JSONObject>): List<JSONObject> {
+    if (audioFormats.isEmpty()) return audioFormats
+    val hasTrackMetadata = audioFormats.any {
+        val (displayName, id, _) = audioTrackInfo(it)
+        displayName.isNotBlank() || id.isNotBlank() || isDubbedAudioFormat(it)
+    }
+    if (!hasTrackMetadata) return audioFormats
+    // Strongest signal first: the track YouTube itself calls original.
+    val original = audioFormats.filter { isOriginalAudioFormat(it) }
+    if (original.isNotEmpty()) return original
+    // Next: Hebrew language track, never a dubbed one.
+    val hebrew = audioFormats.filter { isHebrewAudioFormat(it) && !isDubbedAudioFormat(it) }
+    if (hebrew.isNotEmpty()) return hebrew
+    // Next: default rendition that is not marked dubbed.
+    val defaults = audioFormats.filter {
+        audioTrackInfo(it).third && !isDubbedAudioFormat(it)
+    }
+    if (defaults.isNotEmpty()) return defaults
+    // Last resort: anything not marked dubbed. If every track is a
+    // dub there is no original to play, so return none rather than
+    // silently playing English.
+    return audioFormats.filterNot { isDubbedAudioFormat(it) }
+}
+
 private fun pickStreamUrls(
     streaming: JSONObject,
     quality: String,
@@ -1394,7 +1514,9 @@ private fun pickStreamUrls(
     val adaptive = streaming.optJSONArray("adaptiveFormats") ?: JSONArray()
     val adaptiveList = (0 until adaptive.length()).mapNotNull { adaptive.optJSONObject(it) }
         .filter { it.optString("url").isNotBlank() }
-    val audioFormats = adaptiveList.filter { it.optString("mimeType").startsWith("audio/") }
+    val audioFormats = originalHebrewAudioFormats(
+        adaptiveList.filter { it.optString("mimeType").startsWith("audio/") }
+    )
     // Media3 reliably plays m4a/AAC; webm/opus is only a last resort.
     val m4a = audioFormats.filter { it.optString("mimeType").contains("audio/mp4") }
         .sortedBy { it.optInt("bitrate") }
@@ -1450,7 +1572,11 @@ private fun pickStreamUrls(
     val hls = streaming.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
     val ordered = when (quality) {
         "גבוהה" ->
-            listOfNotNull(hls?.let { Triple(it, 1080, "") }) + atOrBelow.reversed() + above
+            // HLS last: its renditions include auto-dubs with no
+            // DEFAULT flag, while adaptive pairs carry the verified
+            // original Hebrew audio selected above.
+            atOrBelow.reversed() + above +
+                listOfNotNull(hls?.let { Triple(it, 1080, "") })
         "אוטומטית", "נמוכה" ->
             atOrBelow + above + listOfNotNull(hls?.let { Triple(it, 1080, "") })
         else ->
