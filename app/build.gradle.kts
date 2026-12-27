@@ -12,8 +12,8 @@ android {
         applicationId = "com.kolhatorah.app"
         minSdk = 23
         targetSdk = 35
-        versionCode = 22
-        versionName = "2.0.20"
+        versionCode = 23
+        versionName = "2.0.21"
     }
 
     signingConfigs {
