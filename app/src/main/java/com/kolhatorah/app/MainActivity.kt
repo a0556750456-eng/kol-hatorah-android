@@ -41,33 +41,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.viewinterop.AndroidView
 import android.graphics.BitmapFactory
-import android.graphics.SurfaceTexture
-import android.view.Surface
-import android.view.TextureView
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONArray
-import androidx.media3.common.AudioAttributes as Media3AudioAttributes
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.VideoSize
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.database.StandaloneDatabaseProvider
-import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.cache.CacheDataSource
-import androidx.media3.datasource.cache.CacheKeyFactory
-import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
-import androidx.media3.datasource.cache.SimpleCache
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.exoplayer.source.MergingMediaSource
-import java.io.File
 import org.json.JSONObject
 
 private val Ink = Color(0xFF0B1018)
@@ -208,45 +195,18 @@ private enum class Tab(val label: String) {
 }
 
 /**
- * One playback session shared by the full player and the inline mini player.
- * Moving between them only moves the video surface; the player itself
- * is never stopped, so going back to the list keeps the lesson playing in
- * its place in the list.
+ * One official YouTube embedded player session, shared by the full
+ * player and the inline player in the list. The lesson list, pictures
+ * and filters are the app's own; only playback uses YouTube's official
+ * IFrame player, so buffering and adaptive quality work like YouTube.
+ * There is no open YouTube search in the app: navigation away from the
+ * embed is blocked, and the player pauses if it leaves the screen.
  */
-private data class StreamCandidate(
-    val url: String,
-    val userAgent: String,
-    val height: Int = 0,
-    // Most lessons now arrive as separate adaptive video and audio
-    // streams. Only a few older/short lessons still offer one combined
-    // progressive file, which is why only those used to play.
-    val audioUrl: String = ""
-)
-
-/**
- * Disk cache for lesson media. ExoPlayer downloads far ahead into this
- * cache while playing, so weak reception can recover from already
- * downloaded media instead of stopping after a second. One instance per
- * process, as SimpleCache locks its directory.
- */
-@OptIn(UnstableApi::class)
-private object LessonMediaCache {
-    @Volatile private var cache: SimpleCache? = null
-
-    fun get(context: Context): SimpleCache = cache ?: synchronized(this) {
-        cache ?: SimpleCache(
-            File(context.cacheDir, "lesson-media-cache"),
-            LeastRecentlyUsedCacheEvictor(512L * 1024L * 1024L),
-            StandaloneDatabaseProvider(context)
-        ).also { cache = it }
-    }
-}
-
-@OptIn(UnstableApi::class)
 private class LessonPlaybackController {
     var video by mutableStateOf<RabbiVideo?>(null)
     var playlist by mutableStateOf<List<RabbiVideo>>(emptyList())
     var playlistIndex by mutableIntStateOf(0)
+    // Non-blank once a lesson is loaded into the official player.
     var streamUrl by mutableStateOf("")
     var error by mutableStateOf("")
     var playing by mutableStateOf(false)
@@ -255,41 +215,24 @@ private class LessonPlaybackController {
     var durationMs by mutableIntStateOf(0)
     var bufferedPositionMs by mutableIntStateOf(0)
     var bufferTargetMs by mutableIntStateOf(0)
+    // The official player has no audio-only mode and adapts quality
+    // itself; these stay fixed so old settings cannot break playback.
     var audioOnly by mutableStateOf(false)
     var chosenQuality by mutableStateOf("אוטומטית")
     var videoAspectRatio by mutableFloatStateOf(16f / 9f)
 
-    private var appContext: Context? = null
-    private var candidates: List<StreamCandidate> = emptyList()
-    private var candidateIndex = 0
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var webView: WebView? = null
+    private var playerReady = false
+    private var pendingVideoId = ""
+    private var pendingStartSeconds = 0
     private var currentVolumePercent = 100
-    private var resumeAfterPrepareMs = 0
-    private var exoPlayer: ExoPlayer? = null
-    private var surface: Surface? = null
-    private var surfaceTexture: SurfaceTexture? = null
-    private var loadGeneration = 0
-    private var prepared = false
-    private var candidateAttempts = 0
-    private var autoUpgraded = false
-    private var prepareStartedAtMs = 0L
+    private var surfaceAttached = false
+    private var detachGeneration = 0
+    private var customView: android.view.View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     val isActive: Boolean get() = video != null && (loading || streamUrl.isNotBlank() || error.isNotBlank())
-
-    fun attachTexture(texture: SurfaceTexture) {
-        if (surfaceTexture === texture && surface != null) return
-        surface?.release()
-        surfaceTexture = texture
-        surface = Surface(texture)
-        runCatching { exoPlayer?.setVideoSurface(surface) }
-    }
-
-    fun detachTexture(texture: SurfaceTexture) {
-        if (surfaceTexture !== texture) return
-        runCatching { exoPlayer?.setVideoSurface(null) }
-        surface?.release()
-        surface = null
-        surfaceTexture = null
-    }
 
     fun startLesson(
         context: Context,
@@ -300,456 +243,394 @@ private class LessonPlaybackController {
         defaultQuality: String,
         volumePercent: Int
     ) {
-        appContext = context.applicationContext
+        currentVolumePercent = volumePercent
         if (video?.id == newVideo.id && isActive) {
             playlist = newPlaylist
             playlistIndex = newPlaylist.indexOfFirst { it.id == newVideo.id }.coerceAtLeast(0)
+            ensureWebView(context)
             return
         }
         playlist = newPlaylist
         playlistIndex = newPlaylist.indexOfFirst { it.id == newVideo.id }.coerceAtLeast(0)
         video = playlist.getOrNull(playlistIndex) ?: newVideo
-        audioOnly = defaultAudioOnly
-        chosenQuality = defaultQuality
-        load(scope, volumePercent, resumeMs = 0)
+        audioOnly = false
+        chosenQuality = "אוטומטית"
+        ensureWebView(context)
+        loadCurrent(resumeMs = 0)
     }
 
     fun selectLesson(scope: CoroutineScope, index: Int, volumePercent: Int) {
         val next = playlist.getOrNull(index) ?: return
+        currentVolumePercent = volumePercent
         playlistIndex = index
         video = next
-        load(scope, volumePercent, resumeMs = 0)
+        loadCurrent(resumeMs = 0)
     }
 
     fun reload(scope: CoroutineScope, volumePercent: Int) {
-        val resume = if (prepared) {
-            runCatching { exoPlayer?.currentPosition?.toInt() }.getOrNull() ?: positionMs
-        } else positionMs
-        load(scope, volumePercent, resumeMs = resume)
-    }
-
-    private fun load(scope: CoroutineScope, volumePercent: Int, resumeMs: Int) {
-        val current = video ?: return
-        val generation = ++loadGeneration
         currentVolumePercent = volumePercent
-        resumeAfterPrepareMs = resumeMs
-        candidates = emptyList()
-        candidateIndex = 0
+        loadCurrent(resumeMs = positionMs)
+    }
+
+    private fun loadCurrent(resumeMs: Int) {
+        val current = video ?: return
+        if (!current.id.matches(Regex("[A-Za-z0-9_-]{6,20}"))) {
+            loading = false
+            playing = false
+            error = "השיעור הזה לא זמין להפעלה. בחר שיעור אחר מהרשימה."
+            return
+        }
         loading = true
         error = ""
-        streamUrl = ""
         playing = false
-        prepared = false
-        candidateAttempts = 0
-        autoUpgraded = false
+        streamUrl = current.id
         positionMs = resumeMs
-        durationMs = 0
+        durationMs = current.durationSeconds * 1000
         bufferedPositionMs = resumeMs
-        bufferTargetMs = bufferForPlaybackMs()
+        bufferTargetMs = 0
         videoAspectRatio = 16f / 9f
-        runCatching { exoPlayer?.stop() }
-        runCatching { exoPlayer?.clearMediaItems() }
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { fetchDirectStreamCandidates(current.id, chosenQuality, audioOnly) }
-            }
-            if (generation != loadGeneration) return@launch
-            result.fold(
-                onSuccess = { found ->
-                    candidates = found
-                    candidateIndex = 0
-                    prepareCandidate(0)
-                },
-                onFailure = {
-                    loading = false
-                    error = friendlyConnectionError(it)
-                }
-            )
+        pendingVideoId = current.id
+        pendingStartSeconds = (resumeMs / 1000).coerceAtLeast(0)
+        if (playerReady) {
+            eval("loadLesson('${current.id}', $pendingStartSeconds, ${currentVolumePercent.coerceIn(0, 100)})")
         }
-    }
-
-    /**
-     * YouTube-style start: begin within seconds on a light stream,
-     * then keep downloading far ahead in the background and (in
-     * automatic quality) step up once the buffer proves the
-     * connection can carry more. Waiting for 30-45 seconds of media
-     * before starting made long lessons never start on weak
-     * reception, while short ones eventually did.
-     */
-    private fun bufferForPlaybackMs(): Int = when {
-        audioOnly -> 2_000
-        chosenQuality == "גבוהה" -> 3_500
-        else -> 2_500
-    }
-
-    private fun buildLoadControl(): DefaultLoadControl {
-        // Small start/rebuffer cushions for a fast start, but a very
-        // large max buffer so downloading races far ahead in the
-        // background into the disk cache while the lesson plays.
-        val (minBufferMs, maxBufferMs, afterRebufferMs) = when {
-            audioOnly || chosenQuality == "נמוכה" -> Triple(60_000, 1_800_000, 5_000)
-            chosenQuality == "גבוהה" -> Triple(45_000, 900_000, 8_000)
-            else -> Triple(60_000, 1_200_000, 6_000)
-        }
-        return DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                minBufferMs,
-                maxBufferMs,
-                bufferForPlaybackMs(),
-                afterRebufferMs
-            )
-            // Download as far ahead as the time window allows, into the
-            // disk cache, instead of stopping at a small byte target.
-            .setTargetBufferBytes(256 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(60_000, true)
-            .build()
-    }
-
-    private fun prepareCandidate(index: Int, attempt: Int = 0) {
-        candidateAttempts = attempt
-        prepared = false
-        prepareStartedAtMs = android.os.SystemClock.elapsedRealtime()
-        val candidate = candidates.getOrNull(index)
-        if (candidate == null) {
-            loading = false
-            playing = false
-            error = "הפעלת השיעור נכשלה. נסה שוב, או בחר איכות נמוכה או אודיו."
-            return
-        }
-        val context = appContext
-        if (context == null) {
-            loading = false
-            playing = false
-            error = "הפעלת השיעור נכשלה. נסה שוב."
-            return
-        }
-        candidateIndex = index
-        streamUrl = candidate.url
-        loading = true
-        error = ""
-        bufferTargetMs = bufferForPlaybackMs()
-        bufferedPositionMs = resumeAfterPrepareMs
-        runCatching {
-            // A fresh player per candidate/quality so the load-control
-            // cushion always matches the chosen quality and mode.
-            exoPlayer?.release()
-            val player = ExoPlayer.Builder(context)
-                .setLoadControl(buildLoadControl())
-                .build()
-            exoPlayer = player
-            player.setAudioAttributes(
-                Media3AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                    .build(),
-                true
-            )
-            applyVolume(player, currentVolumePercent)
-            // HLS renditions can include YouTube auto-dubs with no
-            // DEFAULT flag. Prefer the Hebrew main/original track so
-            // ExoPlayer never falls back to an English dub.
-            runCatching {
-                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                    .setPreferredAudioLanguage("he")
-                    .setPreferredAudioRoleFlags(C.ROLE_FLAG_MAIN)
-                    .build()
-            }
-            player.setVideoSurface(surface)
-
-            // YouTube's direct media hosts reject many requests that
-            // arrive without the same identity headers used to obtain
-            // the URL, so the data source sends them on every range
-            // request while downloading ahead.
-            val httpFactory = DefaultHttpDataSource.Factory()
-                .setUserAgent(candidate.userAgent)
-                .setDefaultRequestProperties(
-                    mapOf(
-                        "Referer" to "https://www.youtube.com/",
-                        "Origin" to "https://www.youtube.com",
-                        "Accept-Language" to "he-IL,he;q=0.9,en;q=0.8"
-                    )
-                )
-                .setConnectTimeoutMs(15_000)
-                .setReadTimeoutMs(30_000)
-                .setAllowCrossProtocolRedirects(true)
-            val lessonId = video?.id.orEmpty()
-            val candidateUri = Uri.parse(candidate.url)
-            val itag = candidateUri.getQueryParameter("itag") ?: index.toString()
-            // In audio-only mode the candidate itself is the audio
-            // track, and original/dubbed tracks share an itag. The
-            // xtags value separates them in the cache as well.
-            val candidateTrackTag = candidateUri.getQueryParameter("xtags")
-                ?.replace(Regex("[^A-Za-z0-9._=-]"), "_") ?: "original"
-            val cacheKey = "$lessonId|${if (audioOnly) "audio" else "video"}|$chosenQuality|$itag|$candidateTrackTag"
-            val cacheFactory = CacheDataSource.Factory()
-                .setCache(LessonMediaCache.get(context))
-                .setUpstreamDataSourceFactory(httpFactory)
-                .setCacheKeyFactory(CacheKeyFactory { dataSpec ->
-                    // Progressive media is one file, so a stable key
-                    // reuses downloaded ranges even when the signed URL
-                    // changes. HLS has many segment URIs, so each one
-                    // keeps its own key under the same lesson.
-                    if (dataSpec.uri.toString().contains(".m3u8", ignoreCase = true) ||
-                        dataSpec.uri.toString().contains(".ts", ignoreCase = true) ||
-                        dataSpec.uri.toString().contains("manifest", ignoreCase = true)
-                    ) "$cacheKey|${dataSpec.uri}" else cacheKey
-                })
-                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            val mediaItem = MediaItem.fromUri(candidate.url)
-            val videoSource = if (
-                candidate.url.contains(".m3u8", ignoreCase = true) ||
-                candidate.url.contains("manifest", ignoreCase = true)
-            ) {
-                HlsMediaSource.Factory(cacheFactory).createMediaSource(mediaItem)
-            } else {
-                ProgressiveMediaSource.Factory(cacheFactory).createMediaSource(mediaItem)
-            }
-            // Adaptive lessons carry picture and sound as two files.
-            // Merge them in ExoPlayer so every lesson plays, not only
-            // the rare ones with a combined progressive file. The
-            // audio half gets its own cache key via its itag.
-            val mediaSource = if (candidate.audioUrl.isNotBlank()) {
-                val audioUri = Uri.parse(candidate.audioUrl)
-                val audioItag = audioUri.getQueryParameter("itag") ?: "audio"
-                // Original and dubbed tracks share the same itag; the
-                // xtags parameter is what tells them apart. Including
-                // it prevents a cached English dub from being reused
-                // after the original Hebrew track is selected.
-                val audioTrackTag = audioUri.getQueryParameter("xtags")
-                    ?.replace(Regex("[^A-Za-z0-9._=-]"), "_") ?: "original"
-                val audioCacheFactory = CacheDataSource.Factory()
-                    .setCache(LessonMediaCache.get(context))
-                    .setUpstreamDataSourceFactory(httpFactory)
-                    .setCacheKeyFactory(CacheKeyFactory { "$cacheKey|audio|$audioItag|$audioTrackTag" })
-                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-                MergingMediaSource(
-                    videoSource,
-                    ProgressiveMediaSource.Factory(audioCacheFactory)
-                        .createMediaSource(MediaItem.fromUri(candidate.audioUrl))
-                )
-            } else videoSource
-
-            player.addListener(object : Player.Listener {
-                override fun onVideoSizeChanged(videoSize: VideoSize) {
-                    if (videoSize.width > 0 && videoSize.height > 0) {
-                        val ratio = videoSize.width.toFloat() *
-                            videoSize.pixelWidthHeightRatio / videoSize.height.toFloat()
-                        if (ratio.isFinite() && ratio > 0f) {
-                            videoAspectRatio = ratio.coerceIn(0.25f, 4f)
-                        }
-                    }
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    when (playbackState) {
-                        Player.STATE_BUFFERING -> loading = true
-                        Player.STATE_READY -> {
-                            prepared = true
-                            loading = false
-                            if (player.duration > 0) durationMs = player.duration.toInt()
-                            bufferedPositionMs = player.bufferedPosition.toInt().coerceAtLeast(0)
-                        }
-                        Player.STATE_ENDED -> {
-                            playing = false
-                            loading = false
-                        }
-                        Player.STATE_IDLE -> Unit
-                    }
-                }
-
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    playing = isPlaying
-                    if (isPlaying) {
-                        prepared = true
-                        loading = false
-                    }
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    // Resume from where it stopped, not from the start,
-                    // and keep whatever is already in the disk cache.
-                    resumeAfterPrepareMs = runCatching { player.currentPosition.toInt() }
-                        .getOrNull()?.coerceAtLeast(0) ?: positionMs
-                    prepared = false
-                    playing = false
-                    if (candidateAttempts < 2) {
-                        // Weak reception: keep the same stream and try
-                        // again patiently. Anything already downloaded
-                        // stays in the disk cache for the retry.
-                        val delayMs = if (candidateAttempts == 0) 1500L else 3000L
-                        loading = true
-                        this@LessonPlaybackController.error = ""
-                        val retryGeneration = loadGeneration
-                        val retryIndex = candidateIndex
-                        val retryAttempt = candidateAttempts + 1
-                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                            if (loading && retryGeneration == loadGeneration && retryIndex == candidateIndex) {
-                                prepareCandidate(retryIndex, retryAttempt)
-                            }
-                        }, delayMs)
-                    } else if (candidateIndex + 1 < candidates.size) {
-                        prepareCandidate(candidateIndex + 1)
-                    } else {
-                        loading = false
-                        playing = false
-                        prepared = false
-                        this@LessonPlaybackController.error =
-                            "ההפעלה לא התחילה, כנראה בגלל קליטה חלשה או חסימה זמנית. נסה שוב, או בחר איכות נמוכה או אודיו."
-                    }
-                }
-            })
-
-            player.setMediaSource(mediaSource)
-            if (resumeAfterPrepareMs > 0) {
-                player.seekTo(resumeAfterPrepareMs.toLong())
-            }
-            // playWhenReady stays true while ExoPlayer first downloads
-            // the required cushion; it starts by itself only once
-            // bufferForPlaybackMs of media is already on the phone,
-            // and keeps downloading ahead in the background up to
-            // maxBufferMs while the lesson plays.
-            player.playWhenReady = true
-            player.prepare()
-        }.onFailure {
-            prepared = false
-            if (candidateIndex + 1 < candidates.size) {
-                prepareCandidate(candidateIndex + 1)
-            } else {
-                loading = false
-                playing = false
-                error = "הפעלת השיעור נכשלה. נסה שוב, או בחר איכות נמוכה או אודיו."
-            }
-        }
+        // If the player page is still loading, onReady loads the pending
+        // lesson. Weak reception only delays that page; it is not
+        // reported as a failure after a second.
     }
 
     fun toggle() {
-        val player = exoPlayer ?: return
-        runCatching {
-            if (player.isPlaying || player.playWhenReady) {
-                player.pause()
-                playing = false
-            } else {
-                player.play()
-                playing = prepared
-                loading = !prepared
-            }
+        if (playing) {
+            eval("pauseLesson()")
+            playing = false
+        } else {
+            eval("playLesson()")
+            loading = true
         }
     }
 
     fun seekTo(targetMs: Int) {
         val target = targetMs.coerceAtLeast(0)
-        runCatching { exoPlayer?.seekTo(target.toLong()) }
         positionMs = target
+        eval("seekLesson(${target / 1000})")
     }
 
-    fun seekBy(deltaMs: Int) {
-        val current = if (prepared) {
-            runCatching { exoPlayer?.currentPosition?.toInt() }.getOrNull() ?: positionMs
-        } else positionMs
-        seekTo(current + deltaMs)
-    }
+    fun seekBy(deltaMs: Int) = seekTo(positionMs + deltaMs)
 
     fun refreshPosition() {
-        val player = exoPlayer ?: return
-        runCatching {
-            positionMs = player.currentPosition.toInt().coerceAtLeast(0)
-            bufferedPositionMs = player.bufferedPosition.toInt().coerceAtLeast(0)
-            if (player.duration > 0) durationMs = player.duration.toInt()
-            playing = player.isPlaying
-            if (player.playbackState == Player.STATE_BUFFERING) loading = true
-            if (player.playbackState == Player.STATE_READY) {
-                prepared = true
-                loading = false
-            }
-            maybeAutoUpgrade(player)
-        }
-    }
-
-    /**
-     * Automatic quality starts on the lightest stream so playback
-     * begins in seconds, then steps up once, YouTube-style, only
-     * after the download has raced well ahead of the playhead,
-     * which proves the connection can carry the higher quality.
-     * The switch resumes at the same position.
-     */
-    private fun maybeAutoUpgrade(player: ExoPlayer) {
-        if (autoUpgraded || audioOnly || chosenQuality != "אוטומטית") return
-        if (!player.isPlaying) return
-        val currentHeight = candidates.getOrNull(candidateIndex)?.height ?: 0
-        if (currentHeight !in 1..240) return
-        val bufferedAheadMs = player.bufferedPosition - player.currentPosition
-        if (player.currentPosition < 15_000 || bufferedAheadMs < 60_000) return
-        val targetIndex = candidates.indexOfFirst { it.height in 241..480 }
-        if (targetIndex < 0) return
-        autoUpgraded = true
-        resumeAfterPrepareMs = player.currentPosition.toInt().coerceAtLeast(0)
-        prepareCandidate(targetIndex)
+        if (playerReady) eval("reportState()")
     }
 
     fun stopAndClear() {
-        loadGeneration++
-        runCatching { exoPlayer?.stop() }
-        runCatching { exoPlayer?.clearMediaItems() }
+        eval("pauseLesson()")
         video = null
-        candidates = emptyList()
-        candidateIndex = 0
         playlist = emptyList()
         playlistIndex = 0
         streamUrl = ""
         error = ""
         playing = false
         loading = false
-        prepared = false
         positionMs = 0
         durationMs = 0
         bufferedPositionMs = 0
         bufferTargetMs = 0
-        videoAspectRatio = 16f / 9f
+        pendingVideoId = ""
     }
 
     fun release() {
-        loadGeneration++
-        runCatching { exoPlayer?.release() }
-        exoPlayer = null
-        surface?.release()
-        surface = null
-        surfaceTexture = null
+        hideCustomView()
+        webView?.let { view ->
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.stopLoading()
+            view.destroy()
+        }
+        webView = null
+        playerReady = false
     }
+
+    fun surfaceAttached() {
+        surfaceAttached = true
+        detachGeneration++
+    }
+
+    fun surfaceDetached() {
+        surfaceAttached = false
+        val generation = ++detachGeneration
+        // Moving between the list and the full player re-attaches the
+        // same WebView immediately. If it stays off screen (scrolled
+        // away or another tab), pause: the official player must stay
+        // visible and must not keep playing in the background.
+        mainHandler.postDelayed({
+            if (!surfaceAttached && generation == detachGeneration && playing) {
+                eval("pauseLesson()")
+                playing = false
+            }
+        }, 400)
+    }
+
+    private fun eval(script: String) {
+        val view = webView ?: return
+        mainHandler.post { runCatching { view.evaluateJavascript(script, null) } }
+    }
+
+    private fun hideCustomView() {
+        customView?.let { view -> (view.parent as? ViewGroup)?.removeView(view) }
+        customView = null
+        runCatching { customViewCallback?.onCustomViewHidden() }
+        customViewCallback = null
+    }
+
+    fun obtainWebView(context: Context): WebView {
+        ensureWebView(context)
+        val view = webView!!
+        (view.parent as? ViewGroup)?.removeView(view)
+        return view
+    }
+
+    private fun ensureWebView(context: Context) {
+        if (webView != null) return
+        val view = WebView(context.applicationContext)
+        webView = view
+        view.setBackgroundColor(android.graphics.Color.BLACK)
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = false
+            displayZoomControls = false
+            setSupportZoom(false)
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
+        view.addJavascriptInterface(PlayerBridge(), "KolHaravPlayer")
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest
+            ): Boolean {
+                val url = request.url.toString()
+                // Only the embed itself may load. Tapping the YouTube
+                // logo or title must not open open YouTube search or
+                // recommendations inside the app.
+                val allowed = url.startsWith("https://www.youtube-nocookie.com/embed/") ||
+                    url.startsWith("https://www.youtube.com/embed/") ||
+                    url.startsWith("https://com.kolhatorah.app")
+                return !allowed
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError
+            ) {
+                if (request.isForMainFrame) {
+                    mainHandler.post {
+                        loading = false
+                        playing = false
+                        this@LessonPlaybackController.error =
+                            "הנגן לא נטען, כנראה בגלל קליטה חלשה. נסה שוב בעוד רגע."
+                    }
+                }
+            }
+        }
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(
+                custom: android.view.View,
+                callback: CustomViewCallback
+            ) {
+                val activity = context as? android.app.Activity
+                val decor = activity?.window?.decorView as? ViewGroup
+                if (decor == null) {
+                    callback.onCustomViewHidden()
+                    return
+                }
+                hideCustomView()
+                customView = custom
+                customViewCallback = callback
+                decor.addView(
+                    custom,
+                    ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+
+            override fun onHideCustomView() = hideCustomView()
+        }
+        // The base URL identifies the app to YouTube through the
+        // Referer header, as required for the embedded player. Using
+        // youtube.com itself as the base makes YouTube reject the
+        // embed, and no base at all gives the configuration error.
+        view.loadDataWithBaseURL(
+            "https://com.kolhatorah.app",
+            officialPlayerHtml(),
+            "text/html",
+            "UTF-8",
+            null
+        )
+    }
+
+    private inner class PlayerBridge {
+        @JavascriptInterface
+        fun onReady() {
+            mainHandler.post {
+                playerReady = true
+                val id = pendingVideoId
+                if (id.isNotBlank()) {
+                    eval("loadLesson('$id', $pendingStartSeconds, ${currentVolumePercent.coerceIn(0, 100)})")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onState(state: Int, currentSeconds: Double, durationSeconds: Double, loadedFraction: Double) {
+            mainHandler.post {
+                if (durationSeconds > 0) durationMs = (durationSeconds * 1000).toInt()
+                if (currentSeconds >= 0) positionMs = (currentSeconds * 1000).toInt()
+                if (durationMs > 0 && loadedFraction in 0.0..1.0) {
+                    bufferedPositionMs = (durationMs * loadedFraction).toInt()
+                }
+                when (state) {
+                    1 -> { // playing
+                        playing = true
+                        loading = false
+                        error = ""
+                    }
+                    2 -> { // paused
+                        playing = false
+                        loading = false
+                    }
+                    3 -> loading = true // buffering, YouTube handles it
+                    0 -> { // ended: move to the next lesson in our list
+                        playing = false
+                        loading = false
+                        if (playlistIndex < playlist.lastIndex) {
+                            selectLesson(
+                                CoroutineScope(Dispatchers.Main),
+                                playlistIndex + 1,
+                                currentVolumePercent
+                            )
+                        }
+                    }
+                    -1, 5 -> Unit // unstarted / cued
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onPlayerError(code: Int) {
+            mainHandler.post {
+                loading = false
+                playing = false
+                error = when (code) {
+                    101, 150 ->
+                        "בעל השיעור לא מאפשר להפעיל אותו בתוך אפליקציות. בחר שיעור אחר מהרשימה, או עבור לשיעור הבא בחץ."
+                    100 -> "השיעור לא נמצא או הוסר. בחר שיעור אחר מהרשימה."
+                    153 ->
+                        "הנגן הרשמי לא זיהה את האפליקציה. נסה שוב; אם זה חוזר, סגור ופתח את האפליקציה."
+                    else ->
+                        "הפעלת השיעור נכשלה בנגן הרשמי. נסה שוב, או בחר שיעור אחר."
+                }
+            }
+        }
+    }
+
+    private fun officialPlayerHtml(): String = """
+        <!DOCTYPE html>
+        <html dir="rtl" lang="he">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+          <meta name="referrer" content="strict-origin-when-cross-origin">
+          <style>
+            html, body { margin:0; padding:0; background:#000; height:100%; overflow:hidden; }
+            #player { position:absolute; inset:0; width:100%; height:100%; }
+            iframe { width:100%; height:100%; border:0; }
+          </style>
+        </head>
+        <body>
+          <div id="player"></div>
+          <script>
+            var player = null;
+            var ready = false;
+            var pendingId = '';
+            var pendingStart = 0;
+            var pendingVolume = 100;
+            function report() {
+              if (!ready || !player || !player.getPlayerState) return;
+              try {
+                KolHaravPlayer.onState(
+                  player.getPlayerState(),
+                  player.getCurrentTime() || 0,
+                  player.getDuration() || 0,
+                  player.getVideoLoadedFraction() || 0
+                );
+              } catch (e) {}
+            }
+            function loadLesson(id, startSeconds, volume) {
+              pendingId = id; pendingStart = startSeconds || 0; pendingVolume = volume;
+              if (!ready || !player) return;
+              try {
+                player.loadVideoById({ videoId: id, startSeconds: pendingStart });
+                player.setVolume(volume);
+              } catch (e) {}
+            }
+            function playLesson() { if (ready && player) player.playVideo(); }
+            function pauseLesson() { if (ready && player) player.pauseVideo(); }
+            function seekLesson(seconds) {
+              if (ready && player) { player.seekTo(seconds, true); report(); }
+            }
+            function reportState() { report(); }
+            function onYouTubeIframeAPIReady() {
+              player = new YT.Player('player', {
+                host: 'https://www.youtube-nocookie.com',
+                width: '100%',
+                height: '100%',
+                playerVars: {
+                  autoplay: 1,
+                  controls: 1,
+                  rel: 0,
+                  playsinline: 1,
+                  hl: 'he',
+                  iv_load_policy: 3,
+                  fs: 1,
+                  origin: 'https://com.kolhatorah.app'
+                },
+                events: {
+                  onReady: function() {
+                    ready = true;
+                    KolHaravPlayer.onReady();
+                    if (pendingId) loadLesson(pendingId, pendingStart, pendingVolume);
+                    setInterval(report, 500);
+                  },
+                  onStateChange: function() { report(); },
+                  onError: function(event) { KolHaravPlayer.onPlayerError(event.data); }
+                }
+              });
+            }
+          </script>
+          <script src="https://www.youtube.com/iframe_api"></script>
+        </body>
+        </html>
+    """.trimIndent()
 }
 
 @Composable
 private fun PlayerSurface(controller: LessonPlaybackController, modifier: Modifier = Modifier) {
-    // Letterbox the real video aspect ratio inside the 16:9 stage.
-    // A TextureView filling the stage stretched 4:3, vertical and
-    // other non-16:9 lessons; sizing it to fit preserves proportions
-    // with black bars instead of distortion.
-    BoxWithConstraints(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
-        val ratio = controller.videoAspectRatio.coerceIn(0.25f, 4f)
-        val containerRatio = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 16f / 9f
-        val fittedWidth = if (ratio >= containerRatio) maxWidth else maxHeight * ratio
-        val fittedHeight = if (ratio >= containerRatio) maxWidth / ratio else maxHeight
+    // One persistent official-player WebView moves between the list
+    // card and the full player without restarting the lesson.
+    DisposableEffect(controller) {
+        controller.surfaceAttached()
+        onDispose { controller.surfaceDetached() }
+    }
+    Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
         AndroidView(
-            modifier = Modifier.size(fittedWidth, fittedHeight),
-            factory = { context ->
-            TextureView(context).apply {
-                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-                        controller.attachTexture(texture)
-                    }
-                    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
-                    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                        controller.detachTexture(texture)
-                        return true
-                    }
-                    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
-                }
-                if (isAvailable) surfaceTexture?.let { controller.attachTexture(it) }
-            }
-        },
-            update = { view ->
-                if (view.isAvailable) view.surfaceTexture?.let { controller.attachTexture(it) }
-            }
+            modifier = Modifier.fillMaxSize(),
+            factory = { context -> controller.obtainWebView(context) },
+            update = { controller.surfaceAttached() }
         )
     }
 }
@@ -1022,7 +903,7 @@ private fun VideoCard(
             .clickable { if (isCurrent) onExpandPlayer() else onClick() }
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
-            if (isCurrent && !playback.audioOnly && playback.streamUrl.isNotBlank()) {
+            if (isCurrent && playback.streamUrl.isNotBlank()) {
                 // Inline mini player: the same playback session continues here,
                 // in this lesson's place in the list, with the rest below.
                 PlayerSurface(playback, Modifier.fillMaxSize())
@@ -1072,12 +953,12 @@ private fun VideoCard(
                 if (playback.loading && playback.bufferTargetMs > 0) {
                     val bufferedSeconds = ((playback.bufferedPositionMs - playback.positionMs).coerceAtLeast(0) / 1000)
                     Text(
-                        "מתחיל תוך שניות ומוריד קדימה ברקע… נטענו $bufferedSeconds שניות",
+                        "הנגן הרשמי טוען ומתאים את האיכות לקליטה…",
                         color = Gold, fontSize = 12.sp
                     )
                 } else if (playback.bufferedPositionMs > playback.positionMs) {
                     Text(
-                        "נטען קדימה עד ${formatPlaybackTime(playback.bufferedPositionMs)}",
+                        "מתנגן בנגן יוטיוב הרשמי בתוך האפליקציה",
                         color = Muted, fontSize = 12.sp
                     )
                 }
@@ -1197,17 +1078,10 @@ private fun InAppPlayerScreen(
                     )
                 }
         ) {
-            if (!playback.audioOnly && playback.streamUrl.isNotBlank()) {
+            if (playback.streamUrl.isNotBlank()) {
                 PlayerSurface(playback, Modifier.fillMaxSize())
             } else {
                 LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
-            }
-            if (playback.audioOnly) {
-                Box(
-                    Modifier.align(Alignment.BottomStart).padding(10.dp)
-                        .clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(alpha = 0.65f))
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                ) { Text("אודיו בלבד · איכות ${playback.chosenQuality}", color = Color.White, fontSize = 11.sp) }
             }
             if (playback.loading) {
                 CircularProgressIndicator(Modifier.align(Alignment.Center), color = Gold)
@@ -1228,12 +1102,12 @@ private fun InAppPlayerScreen(
             if (playback.loading && playback.bufferTargetMs > 0) {
                 val bufferedSeconds = ((playback.bufferedPositionMs - playback.positionMs).coerceAtLeast(0) / 1000)
                 Text(
-                    "מתחיל תוך שניות ומוריד קדימה ברקע… נטענו $bufferedSeconds שניות",
+                    "הנגן הרשמי טוען ומתאים את האיכות לקליטה…",
                     color = Gold, fontSize = 14.sp
                 )
             } else if (playback.bufferedPositionMs > playback.positionMs) {
                 Text(
-                    "נטען קדימה עד ${formatPlaybackTime(playback.bufferedPositionMs)} וממשיך להוריד ברקע",
+                    "מתנגן בנגן יוטיוב הרשמי · האיכות מסתגלת לפי הקליטה",
                     color = Muted, fontSize = 13.sp
                 )
             }
@@ -1345,52 +1219,10 @@ private fun InAppPlayerScreen(
                             modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
                         )
                     }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = !playback.audioOnly,
-                            onClick = {
-                                if (playback.audioOnly) {
-                                    playback.audioOnly = false
-                                    playback.chosenQuality = videoQuality
-                                    onReload()
-                                }
-                            },
-                            label = { Text("וידאו", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
-                            modifier = Modifier.weight(1f).height(48.dp)
-                        )
-                        FilterChip(
-                            selected = playback.audioOnly,
-                            onClick = {
-                                if (!playback.audioOnly) {
-                                    playback.audioOnly = true
-                                    playback.chosenQuality = audioQuality
-                                    onReload()
-                                }
-                            },
-                            label = { Text("אודיו", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
-                            modifier = Modifier.weight(1f).height(48.dp)
-                        )
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf("נמוכה", "רגילה", "אוטומטית", "גבוהה").forEach { quality ->
-                            FilterChip(
-                                selected = playback.chosenQuality == quality,
-                                onClick = {
-                                    if (playback.chosenQuality != quality) {
-                                        playback.chosenQuality = quality
-                                        onReload()
-                                    }
-                                },
-                                label = { Text(quality, fontSize = 14.sp) },
-                                modifier = Modifier.weight(1f).height(44.dp)
-                            )
-                        }
+                    Text(
+                        "נגן יוטיוב רשמי בתוך האפליקציה · האיכות מסתגלת לפי הקליטה כמו ביוטיוב, וייתכנו פרסומות של יוטיוב. הרשימה היא רק מהרבנים שאישרת, בלי חיפוש פתוח.",
+                        color = Muted, fontSize = 13.sp
+                    )
                     }
                 }
             }
@@ -1405,381 +1237,6 @@ private fun formatPlaybackTime(ms: Int): String {
     } else {
         "%d:%02d".format(totalSeconds / 60, totalSeconds % 60)
     }
-}
-
-/**
- * Resolves a direct media stream for one approved lesson so playback
- * happens entirely in the app's own player. No YouTube page, search,
- * recommendations or embedded YouTube interface is ever shown.
- */
-@OptIn(UnstableApi::class)
-private fun applyVolume(player: ExoPlayer, volumePercent: Int) {
-    // ExoPlayer volume is 0..1; above 100% needs a loudness enhancer
-    // on the player's audio session, exactly as before.
-    val level = (volumePercent / 100f).coerceIn(0f, 1f)
-    runCatching { player.volume = level }
-    if (volumePercent > 100) {
-        runCatching {
-            val enhancer = android.media.audiofx.LoudnessEnhancer(player.audioSessionId)
-            enhancer.setTargetGain((volumePercent - 100) * 10)
-            enhancer.enabled = true
-        }
-    }
-}
-
-/**
- * Ordered playable URLs from one player response. The player tries them in
- * order, so a rejected format falls through to the next instead of failing
- * the whole lesson.
- */
-
-/**
- * YouTube auto-dubbed lessons carry one adaptive audio file per
- * language, all with the same itags. Picking simply the lightest m4a
- * therefore chose whichever dub sorted first, often English.
- * The original track is identified by audioTrack metadata:
- * displayName contains "original" (localized), audioIsDefault marks
- * the default rendition, the id starts with the language code, and
- * the stream URL xtags parameter says acont=dubbed for dubs.
- * Only original/Hebrew audio is ever offered when it can be told
- * apart; dubbed tracks are excluded entirely, not just deprioritized.
- */
-private fun audioTrackInfo(format: JSONObject): Triple<String, String, Boolean> {
-    val track = format.optJSONObject("audioTrack")
-    val displayName = track?.optString("displayName").orEmpty()
-    val id = track?.optString("id").orEmpty()
-    val isDefault = track?.optBoolean("audioIsDefault", false) ?: false
-    return Triple(displayName, id, isDefault)
-}
-
-private fun isDubbedAudioFormat(format: JSONObject): Boolean {
-    val (displayName, _, _) = audioTrackInfo(format)
-    val name = displayName.lowercase()
-    val url = format.optString("url").lowercase()
-    return name.contains("dubbed") || name.contains("דיבוב") ||
-        name.contains("מדובב") || url.contains("acont%3ddubbed") ||
-        url.contains("acont=dubbed")
-}
-
-private fun isOriginalAudioFormat(format: JSONObject): Boolean {
-    val (displayName, _, _) = audioTrackInfo(format)
-    val name = displayName.lowercase()
-    val url = format.optString("url").lowercase()
-    return name.contains("original") || name.contains("מקורי") ||
-        name.contains("מקורית") || url.contains("acont%3doriginal") ||
-        url.contains("acont=original")
-}
-
-private fun isHebrewAudioFormat(format: JSONObject): Boolean {
-    val (displayName, id, _) = audioTrackInfo(format)
-    val language = id.substringBefore('.').lowercase()
-    val name = displayName.lowercase()
-    val url = format.optString("url").lowercase()
-    return language == "he" || language == "iw" ||
-        language.startsWith("he-") || language.startsWith("iw-") ||
-        name.contains("עברית") || name.contains("hebrew") ||
-        url.contains("lang%3dhe") || url.contains("lang=he") ||
-        url.contains("lang%3diw") || url.contains("lang=iw")
-}
-
-private fun originalHebrewAudioFormats(audioFormats: List<JSONObject>): List<JSONObject> {
-    if (audioFormats.isEmpty()) return audioFormats
-    val hasTrackMetadata = audioFormats.any {
-        val (displayName, id, _) = audioTrackInfo(it)
-        displayName.isNotBlank() || id.isNotBlank() || isDubbedAudioFormat(it)
-    }
-    if (!hasTrackMetadata) return audioFormats
-    // Strongest signal first: the track YouTube itself calls original.
-    val original = audioFormats.filter { isOriginalAudioFormat(it) }
-    if (original.isNotEmpty()) return original
-    // Next: Hebrew language track, never a dubbed one.
-    val hebrew = audioFormats.filter { isHebrewAudioFormat(it) && !isDubbedAudioFormat(it) }
-    if (hebrew.isNotEmpty()) return hebrew
-    // Next: default rendition that is not marked dubbed.
-    val defaults = audioFormats.filter {
-        audioTrackInfo(it).third && !isDubbedAudioFormat(it)
-    }
-    if (defaults.isNotEmpty()) return defaults
-    // Last resort: anything not marked dubbed. If every track is a
-    // dub there is no original to play, so return none rather than
-    // silently playing English.
-    return audioFormats.filterNot { isDubbedAudioFormat(it) }
-}
-
-private fun pickStreamUrls(
-    streaming: JSONObject,
-    quality: String,
-    audioOnly: Boolean
-): List<Triple<String, Int, String>> {
-    val adaptive = streaming.optJSONArray("adaptiveFormats") ?: JSONArray()
-    val adaptiveList = (0 until adaptive.length()).mapNotNull { adaptive.optJSONObject(it) }
-        .filter { it.optString("url").isNotBlank() }
-    val audioFormats = originalHebrewAudioFormats(
-        adaptiveList.filter { it.optString("mimeType").startsWith("audio/") }
-    )
-    // Media3 reliably plays m4a/AAC; webm/opus is only a last resort.
-    val m4a = audioFormats.filter { it.optString("mimeType").contains("audio/mp4") }
-        .sortedBy { it.optInt("bitrate") }
-    val otherAudio = audioFormats.filterNot { it.optString("mimeType").contains("audio/mp4") }
-        .sortedBy { it.optInt("bitrate") }
-    if (audioOnly) {
-        val ordered = when (quality) {
-            "גבוהה" -> m4a.reversed() + otherAudio.reversed()
-            else -> m4a + otherAudio
-        }
-        return ordered.map { Triple(it.optString("url"), 0, "") }
-            .filter { it.first.isNotBlank() }.distinctBy { it.first }
-    }
-    // Pair every adaptive picture stream with the lightest m4a sound
-    // stream. This is the normal shape of a lesson today: separate
-    // video and audio files and no combined progressive file at all.
-    // Searching only for a combined file left most lessons unplayable;
-    // only the few lessons that still had one ever started.
-    val pairedAudioUrl = (m4a.firstOrNull() ?: otherAudio.firstOrNull())
-        ?.optString("url").orEmpty()
-    val adaptiveVideo = adaptiveList
-        .filter { it.optString("mimeType").startsWith("video/") && pairedAudioUrl.isNotBlank() }
-        // Prefer AVC mp4, which every phone decodes in hardware;
-        // VP9/AV1 stay as fallbacks after it at the same height.
-        .sortedWith(compareBy(
-            { it.optInt("height") },
-            { if (it.optString("mimeType").contains("video/mp4")) 0 else 1 },
-            { it.optInt("bitrate") }
-        ))
-    val formats = streaming.optJSONArray("formats") ?: JSONArray()
-    val progressive = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
-        .filter { it.optString("url").isNotBlank() && it.optString("mimeType").contains("video/mp4") }
-        .sortedBy { it.optInt("height") }
-    val maxHeight = when (quality) {
-        "גבוהה" -> 1080
-        "נמוכה" -> 240
-        "אוטומטית" -> 480
-        else -> 360
-    }
-    // Combined files need no pairing; adaptive files carry their
-    // sound stream along. Both compete by height so the lightest
-    // usable picture still starts first on weak reception.
-    val combined = progressive.map { Triple(it.optString("url"), it.optInt("height"), "") }
-    val paired = adaptiveVideo.map {
-        Triple(it.optString("url"), it.optInt("height"), pairedAudioUrl)
-    }
-    val all = (combined + paired)
-        .filter { it.first.isNotBlank() && it.second > 0 }
-        .distinctBy { it.first }
-        .sortedWith(compareBy({ it.second }, { if (it.third.isBlank()) 0 else 1 }))
-    val atOrBelow = all.filter { it.second in 1..maxHeight }
-    val above = all.filter { it.second > maxHeight }
-    val hls = streaming.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
-    val ordered = when (quality) {
-        "גבוהה" ->
-            // HLS last: its renditions include auto-dubs with no
-            // DEFAULT flag, while adaptive pairs carry the verified
-            // original Hebrew audio selected above.
-            atOrBelow.reversed() + above +
-                listOfNotNull(hls?.let { Triple(it, 1080, "") })
-        "אוטומטית", "נמוכה" ->
-            atOrBelow + above + listOfNotNull(hls?.let { Triple(it, 1080, "") })
-        else ->
-            atOrBelow.reversed() + above + listOfNotNull(hls?.let { Triple(it, 1080, "") })
-    }
-    return ordered.distinctBy { it.first }
-}
-
-/** Visitor id from YouTube's public home page, like a normal browser session. */
-private fun fetchVisitorData(): String = runCatching {
-    val connection = URL("https://www.youtube.com/?hl=he&gl=IL").openConnection() as HttpURLConnection
-    connection.connectTimeout = 8000
-    connection.readTimeout = 12000
-    connection.requestMethod = "GET"
-    connection.setRequestProperty(
-        "User-Agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    )
-    connection.setRequestProperty("Accept-Language", "he-IL,he;q=0.9,en;q=0.8")
-    connection.setRequestProperty("Cookie", "CONSENT=YES+cb.20240101-00-p0.he+FX+1; SOCS=CAI")
-    try {
-        if (connection.responseCode !in 200..299) return@runCatching ""
-        val html = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        Regex("\"visitorData\":\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1).orEmpty()
-    } finally {
-        connection.disconnect()
-    }
-}.getOrDefault("")
-
-private fun fetchDirectStreamCandidates(videoId: String, quality: String = "אוטומטית", audioOnly: Boolean = false): List<StreamCandidate> {
-    // Current client identities. The numeric client id headers are required:
-    // without them YouTube answers with no streamingData at all, which the
-    // app used to surface as "אין נתוני הפעלה".
-    data class PlayerClient(val name: String, val id: Int, val version: String, val userAgent: String)
-    val clients = listOf(
-        // IOS first: in live checks it returned usable adaptive
-        // streams for every lesson, while ANDROID_VR was bot-blocked
-        // and ANDROID returned formats without URLs.
-        PlayerClient("IOS", 5, "20.49.6",
-            "com.google.ios.youtube/20.49.6 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X;)"),
-        PlayerClient("ANDROID_VR", 28, "1.65.10",
-            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
-        PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", 85, "2.0",
-            "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36"),
-        PlayerClient("WEB_EMBEDDED_PLAYER", 56, "1.20241201.01.00",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
-        PlayerClient("MWEB", 2, "2.20241202.07.00",
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"),
-        PlayerClient("ANDROID", 3, "21.02.35",
-            "com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip"),
-        PlayerClient("WEB", 1, "2.20241202.01.00",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-    )
-    // A fresh visitor id from YouTube's own public page is what a normal
-    // browser session sends. Without it YouTube often answers with the
-    // "sign in to confirm you're not a bot" block. This is not account
-    // sign-in and does not bypass any account verification.
-    var visitorData = fetchVisitorData()
-    var lastError: Exception? = null
-    var playabilityReason = ""
-    val collected = mutableListOf<StreamCandidate>()
-    var successfulClients = 0
-    for (pass in 1..2) {
-    if (pass == 2) {
-        // Bot block on every client: wait briefly and retry once with a
-        // fresh visitor id, exactly like reloading the page would.
-        Thread.sleep(2500)
-        visitorData = fetchVisitorData()
-    }
-    for (clientSpec in clients) {
-        try {
-            val client = JSONObject()
-                .put("clientName", clientSpec.name)
-                .put("clientVersion", clientSpec.version)
-                .put("hl", "he")
-                .put("gl", "IL")
-            if (visitorData.isNotBlank()) client.put("visitorData", visitorData)
-            when (clientSpec.name) {
-                "ANDROID" -> client.put("androidSdkVersion", 30)
-                "ANDROID_VR" -> {
-                    client.put("deviceMake", "Oculus")
-                    client.put("deviceModel", "Quest 3")
-                    client.put("androidSdkVersion", 32)
-                    client.put("osName", "Android")
-                    client.put("osVersion", "12L")
-                }
-                "IOS" -> {
-                    client.put("deviceMake", "Apple")
-                    client.put("deviceModel", "iPhone16,2")
-                    client.put("osName", "iOS")
-                    client.put("osVersion", "18.5")
-                }
-            }
-            val body = JSONObject()
-                .put("context", JSONObject()
-                    .put("client", client)
-                    .put("user", JSONObject().put("lockedSafetyMode", false))
-                    .put("request", JSONObject().put("useSsl", true)))
-                .put("videoId", videoId)
-                .put("racyCheckOk", true)
-                .put("contentCheckOk", true)
-                .put("playbackContext", JSONObject().put("contentPlaybackContext",
-                    JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
-                        .put("referer", "https://www.youtube.com/watch?v=$videoId")))
-                .toString()
-            val connection = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .openConnection() as HttpURLConnection
-            connection.connectTimeout = 15000
-            connection.readTimeout = 30000
-            connection.requestMethod = "POST"
-            connection.doOutput = true
-            connection.setRequestProperty("Content-Type", "application/json")
-            connection.setRequestProperty("User-Agent", clientSpec.userAgent)
-            connection.setRequestProperty("X-YouTube-Client-Name", clientSpec.id.toString())
-            connection.setRequestProperty("X-YouTube-Client-Version", clientSpec.version)
-            if (visitorData.isNotBlank()) {
-                connection.setRequestProperty("X-Goog-Visitor-Id", visitorData)
-            }
-            connection.setRequestProperty("Origin", "https://www.youtube.com")
-            connection.setRequestProperty("Referer", "https://www.youtube.com/watch?v=$videoId")
-            val response = try {
-                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                val code = connection.responseCode
-                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                if (code !in 200..299) throw IllegalStateException("HTTP $code")
-                text
-            } finally {
-                connection.disconnect()
-            }
-            val playerResponse = JSONObject(response)
-            val playability = playerResponse.optJSONObject("playabilityStatus")
-            val status = playability?.optString("status").orEmpty()
-            if (status.isNotBlank() && status != "OK") {
-                playabilityReason = playability?.optString("reason").orEmpty()
-                    .ifBlank { status }
-            }
-            val streaming = playerResponse.optJSONObject("streamingData")
-            if (streaming != null) {
-                val urls = pickStreamUrls(streaming, quality, audioOnly)
-                if (urls.isNotEmpty()) {
-                    successfulClients++
-                    urls.forEach { (url, height, audioUrl) ->
-                        if (collected.none { it.url == url }) {
-                            collected += StreamCandidate(url, clientSpec.userAgent, height, audioUrl)
-                        }
-                    }
-                    // Start as soon as one client gave a usable set of
-                    // formats; waiting for a second identity only delays
-                    // the first frame on weak reception. Extra clients
-                    // are consulted only when the first gave too little.
-                    if (collected.size >= 3) return collected
-                    if (successfulClients >= 2) return collected
-                }
-            }
-            // No usable stream from this client: try the next identity
-            // instead of failing the whole lesson.
-            lastError = IllegalStateException(
-                if (playabilityReason.isNotBlank()) "אין נתוני הפעלה: $playabilityReason"
-                else "אין נתוני הפעלה"
-            )
-        } catch (error: Exception) {
-            lastError = error
-        }
-    }
-    if (collected.isNotEmpty()) return collected
-    val botBlocked = playabilityReason.contains("Sign in", true) ||
-        playabilityReason.contains("bot", true)
-    if (!botBlocked) break
-    }
-    // Last resort: the public watch page embeds a player response.
-    try {
-        val page = readYouTubePage(URL("https://www.youtube.com/watch?v=$videoId&hl=he&gl=IL"))
-        val embedded = extractJsonAfterMarker(page, "ytInitialPlayerResponse")
-        val streaming = embedded?.optJSONObject("streamingData")
-        if (streaming != null) {
-            val urls = pickStreamUrls(streaming, quality, audioOnly)
-            if (urls.isNotEmpty()) {
-                return urls.map { (url, height, audioUrl) ->
-                    StreamCandidate(
-                        url,
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                        height,
-                        audioUrl
-                    )
-                }
-            }
-        }
-        val reason = embedded?.optJSONObject("playabilityStatus")?.optString("reason").orEmpty()
-        if (reason.isNotBlank()) playabilityReason = reason
-    } catch (error: Exception) {
-        if (lastError == null) lastError = error
-    }
-    throw IllegalStateException(
-        when {
-            playabilityReason.contains("Sign in", true) || playabilityReason.contains("bot", true) ->
-                "יוטיוב ביקש אימות נגד בוטים וחסם זמנית את ההפעלה מהמכשיר. ניסינו כמה דרכי חיבור חוקיות. זו לא בעיית קליטה ולא צריך להיכנס לחשבון, נסה שוב בעוד כמה דקות או ברשת אחרת."
-            playabilityReason.isNotBlank() ->
-                "השיעור לא זמין להפעלה כרגע. נסה שוב בעוד כמה דקות או בחר שיעור אחר."
-            else -> lastError?.message?.takeIf { it.isNotBlank() }
-                ?: "טעינת השיעור נכשלה. נסה שוב."
-        }
-    )
 }
 
 @Composable
@@ -2453,15 +1910,9 @@ private fun SettingsScreen(
             }
         }
         item {
-            SettingsSection("איכות הפעלה", "ברירת מחדל: אוטומטית · ניתן לשנות בכל עת") {
-                ChoiceRow(listOf("נמוכה", "אוטומטית", "רגילה", "גבוהה"), videoQuality, onVideoQuality)
-                Divider(color = Panel2)
-                Text("איכות שמע", color = Cream, fontWeight = FontWeight.Medium)
-                ChoiceRow(listOf("נמוכה", "אוטומטית", "רגילה", "גבוהה"), audioQuality, onAudioQuality)
-                Divider(color = Panel2)
-                Text("הפעלת הרצאות", color = Cream, fontWeight = FontWeight.Medium)
-                ChoiceRow(listOf("וידאו", "אודיו", "בחירה בכל סרטון"), playbackMode, onPlaybackMode)
-                Text("הבחירות באמת משנות את הניגון: נמוכה עד 240p, אוטומטית מתחילה תוך שניות באיכות נמוכה ועולה לפי הקליטה כמו יוטיוב, רגילה מתחילה ב־360p, גבוהה האיכות הגבוהה הזמינה. אפשר גם להחליף וידאו/אודיו ואיכות בתוך הנגן עצמו.", color = Muted, fontSize = 11.sp)
+            SettingsSection("נגן השיעורים", "נגן יוטיוב רשמי בתוך האפליקציה") {
+                Text("הרשימה, התמונות והסינונים הם של קול הרב בלבד: רק שיעורים מהרבנים שאישרת, בלי חיפוש פתוח ובלי המלצות. הניגון עצמו נעשה בנגן הרשמי של יוטיוב בתוך האפליקציה, כדי שיטען מהר ויתאים את האיכות לקליטה כמו ביוטיוב.", color = Muted, fontSize = 12.sp)
+                Text("בתוך מלבן הנגן יראו את כפתורי יוטיוב וייתכנו פרסומות. אין אודיו בלבד ואין ניגון ברקע כשהנגן לא על המסך.", color = Gold, fontSize = 12.sp)
             }
         }
         item {
@@ -2473,7 +1924,7 @@ private fun SettingsScreen(
                     Text("100% רגיל", color = Muted, fontSize = 10.sp)
                     Text("200%", color = Muted, fontSize = 10.sp)
                 }
-                Text("השיעורים מתנגנים בנגן של קול הרב בלבד, בלי ממשק חיצוני.", color = Muted, fontSize = 11.sp)
+                Text("עוצמת השמע חלה עד 100% בנגן הרשמי; מעל זה משתמשים בעוצמת המכשיר.", color = Muted, fontSize = 11.sp)
             }
         }
         item {
