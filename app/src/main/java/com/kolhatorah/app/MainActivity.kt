@@ -253,7 +253,6 @@ private class LessonPlaybackController {
         playlist = newPlaylist
         playlistIndex = newPlaylist.indexOfFirst { it.id == newVideo.id }.coerceAtLeast(0)
         video = playlist.getOrNull(playlistIndex) ?: newVideo
-        audioOnly = false
         chosenQuality = "אוטומטית"
         ensureWebView(context)
         loadCurrent(resumeMs = 0)
@@ -297,6 +296,16 @@ private class LessonPlaybackController {
         // If the player page is still loading, onReady loads the pending
         // lesson. Weak reception only delays that page; it is not
         // reported as a failure after a second.
+    }
+
+    fun setAudioOnly(value: Boolean) {
+        // The official player has no true audio-only stream. Audio mode
+        // keeps the player visible (as YouTube requires) but small,
+        // next to the lesson picture, and asks for the smallest
+        // quality so it uses little data like audio.
+        audioOnly = value
+        eval(if (value) "setQuality('tiny')" else "setQuality('default')")
+        eval("resizePlayer()")
     }
 
     fun toggle() {
@@ -391,13 +400,19 @@ private class LessonPlaybackController {
         if (webView != null) return
         val view = WebView(context.applicationContext)
         webView = view
+        view.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        view.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
         view.setBackgroundColor(android.graphics.Color.BLACK)
         view.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
-            useWideViewPort = true
-            loadWithOverviewMode = true
+            useWideViewPort = false
+            loadWithOverviewMode = false
+            textZoom = 100
             builtInZoomControls = false
             displayZoomControls = false
             setSupportZoom(false)
@@ -547,8 +562,8 @@ private class LessonPlaybackController {
           <meta name="referrer" content="strict-origin-when-cross-origin">
           <style>
             html, body { margin:0; padding:0; background:#000; height:100%; overflow:hidden; }
-            #player { position:absolute; inset:0; width:100%; height:100%; }
-            iframe { width:100%; height:100%; border:0; }
+            #player { position:absolute; top:0; left:0; right:0; bottom:0; width:100%; height:100%; }
+            iframe { position:absolute; top:0; left:0; width:100% !important; height:100% !important; border:0; display:block; }
           </style>
         </head>
         <body>
@@ -576,9 +591,21 @@ private class LessonPlaybackController {
               try {
                 player.loadVideoById({ videoId: id, startSeconds: pendingStart });
                 player.setVolume(volume);
+                resizePlayer();
+                setTimeout(resizePlayer, 300);
+                setTimeout(resizePlayer, 1000);
               } catch (e) {}
             }
-            function playLesson() { if (ready && player) player.playVideo(); }
+            function resizePlayer() {
+              try {
+                if (player && player.setSize) player.setSize(window.innerWidth, window.innerHeight);
+              } catch (e) {}
+            }
+            window.addEventListener('resize', resizePlayer);
+            function setQuality(q) {
+              try { if (ready && player && player.setPlaybackQuality) player.setPlaybackQuality(q); } catch (e) {}
+            }
+            function playLesson() { resizePlayer(); if (ready && player) player.playVideo(); }
             function pauseLesson() { if (ready && player) player.pauseVideo(); }
             function seekLesson(seconds) {
               if (ready && player) { player.seekTo(seconds, true); report(); }
@@ -602,6 +629,7 @@ private class LessonPlaybackController {
                 events: {
                   onReady: function() {
                     ready = true;
+                    resizePlayer();
                     KolHaravPlayer.onReady();
                     if (pendingId) loadLesson(pendingId, pendingStart, pendingVolume);
                     setInterval(report, 500);
@@ -899,11 +927,16 @@ private fun VideoCard(
 ) {
     val isCurrent = playback.video?.id == video.id && playback.isActive
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Panel)
+        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(18.dp))
             .clickable { if (isCurrent) onExpandPlayer() else onClick() }
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
-            if (isCurrent && playback.streamUrl.isNotBlank()) {
+            if (isCurrent && playback.streamUrl.isNotBlank() && playback.audioOnly) {
+                Row(Modifier.fillMaxSize()) {
+                    LessonThumbnail(video.thumbnailUrl, Modifier.weight(1f).fillMaxSize())
+                    PlayerSurface(playback, Modifier.width(200.dp).fillMaxSize())
+                }
+            } else if (isCurrent && playback.streamUrl.isNotBlank()) {
                 // Inline mini player: the same playback session continues here,
                 // in this lesson's place in the list, with the rest below.
                 PlayerSurface(playback, Modifier.fillMaxSize())
@@ -1078,7 +1111,12 @@ private fun InAppPlayerScreen(
                     )
                 }
         ) {
-            if (playback.streamUrl.isNotBlank()) {
+            if (playback.streamUrl.isNotBlank() && playback.audioOnly) {
+                Row(Modifier.fillMaxSize()) {
+                    LessonThumbnail(video.thumbnailUrl, Modifier.weight(1f).fillMaxSize())
+                    PlayerSurface(playback, Modifier.width(200.dp).fillMaxSize())
+                }
+            } else if (playback.streamUrl.isNotBlank()) {
                 PlayerSurface(playback, Modifier.fillMaxSize())
             } else {
                 LessonThumbnail(video.thumbnailUrl, Modifier.fillMaxSize())
@@ -1219,8 +1257,32 @@ private fun InAppPlayerScreen(
                             modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
                         )
                     }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { playback.setAudioOnly(false) },
+                            modifier = Modifier.weight(1f).height(52.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (!playback.audioOnly) Gold else Panel2,
+                                contentColor = if (!playback.audioOnly) Ink else Cream
+                            )
+                        ) { Text("וידאו", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
+                        Button(
+                            onClick = { playback.setAudioOnly(true) },
+                            modifier = Modifier.weight(1f).height(52.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (playback.audioOnly) Gold else Panel2,
+                                contentColor = if (playback.audioOnly) Ink else Cream
+                            )
+                        ) { Text("אודיו", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
+                    }
                     Text(
-                        "נגן יוטיוב רשמי בתוך האפליקציה · האיכות מסתגלת לפי הקליטה כמו ביוטיוב, וייתכנו פרסומות של יוטיוב. הרשימה היא רק מהרבנים שאישרת, בלי חיפוש פתוח.",
+                        if (playback.audioOnly)
+                            "מצב אודיו: הנגן נשאר גלוי בקטן ליד התמונה, כמו שיוטיוב דורש, ומנגן באיכות הכי קטנה כדי לחסוך קליטה."
+                        else
+                            "מצב וידאו: רואים את הסרטון בגדול. האיכות מסתגלת לפי הקליטה כמו ביוטיוב, וייתכנו פרסומות של יוטיוב.",
                         color = Muted, fontSize = 13.sp
                     )
                 }
