@@ -1,4 +1,4 @@
-name: Publish release v2.0.19
+name: Publish release v2.0.21
 
 on:
   push:
@@ -15,14 +15,14 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Download artifact from build run 69
+      - name: Download artifact from build run 52034596682
         uses: actions/download-artifact@v4
         with:
           name: kol-hatorah-release-v2
-          run-id: 52032040105
+          run-id: 52034596682
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifact
-      - name: Publish GitHub Release v2.0.19
+      - name: Publish GitHub Release v2.0.21
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -31,4 +31,4 @@ jobs:
           test -n "$APK"
           cp "$APK" app-release.apk
           ls -lh app-release.apk
-          gh release create v2.0.19 app-release.apk --repo a0556750456-eng/kol-hatorah-android --title 'Kol Hatorah 2.0.19' --notes 'Version 2.0.19 for in-app download.'
+          gh release create v2.0.21 app-release.apk --repo a0556750456-eng/kol-hatorah-android --title 'Kol Hatorah 2.0.21' --notes 'Version 2.0.21. Install app-release.apk.'
