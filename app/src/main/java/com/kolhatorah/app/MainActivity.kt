@@ -65,6 +65,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import java.io.File
 import org.json.JSONObject
 
@@ -214,7 +215,11 @@ private enum class Tab(val label: String) {
 private data class StreamCandidate(
     val url: String,
     val userAgent: String,
-    val height: Int = 0
+    val height: Int = 0,
+    // Most lessons now arrive as separate adaptive video and audio
+    // streams. Only a few older/short lessons still offer one combined
+    // progressive file, which is why only those used to play.
+    val audioUrl: String = ""
 )
 
 /**
@@ -474,7 +479,7 @@ private class LessonPlaybackController {
                 })
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
             val mediaItem = MediaItem.fromUri(candidate.url)
-            val mediaSource = if (
+            val videoSource = if (
                 candidate.url.contains(".m3u8", ignoreCase = true) ||
                 candidate.url.contains("manifest", ignoreCase = true)
             ) {
@@ -482,6 +487,23 @@ private class LessonPlaybackController {
             } else {
                 ProgressiveMediaSource.Factory(cacheFactory).createMediaSource(mediaItem)
             }
+            // Adaptive lessons carry picture and sound as two files.
+            // Merge them in ExoPlayer so every lesson plays, not only
+            // the rare ones with a combined progressive file. The
+            // audio half gets its own cache key via its itag.
+            val mediaSource = if (candidate.audioUrl.isNotBlank()) {
+                val audioItag = Uri.parse(candidate.audioUrl).getQueryParameter("itag") ?: "audio"
+                val audioCacheFactory = CacheDataSource.Factory()
+                    .setCache(LessonMediaCache.get(context))
+                    .setUpstreamDataSourceFactory(httpFactory)
+                    .setCacheKeyFactory(CacheKeyFactory { "$cacheKey|audio|$audioItag" })
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                MergingMediaSource(
+                    videoSource,
+                    ProgressiveMediaSource.Factory(audioCacheFactory)
+                        .createMediaSource(MediaItem.fromUri(candidate.audioUrl))
+                )
+            } else videoSource
 
             player.addListener(object : Player.Listener {
                 override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1364,24 +1386,44 @@ private fun applyVolume(player: ExoPlayer, volumePercent: Int) {
  * order, so a rejected format falls through to the next instead of failing
  * the whole lesson.
  */
-private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Boolean): List<Pair<String, Int>> {
+private fun pickStreamUrls(
+    streaming: JSONObject,
+    quality: String,
+    audioOnly: Boolean
+): List<Triple<String, Int, String>> {
     val adaptive = streaming.optJSONArray("adaptiveFormats") ?: JSONArray()
+    val adaptiveList = (0 until adaptive.length()).mapNotNull { adaptive.optJSONObject(it) }
+        .filter { it.optString("url").isNotBlank() }
+    val audioFormats = adaptiveList.filter { it.optString("mimeType").startsWith("audio/") }
+    // Media3 reliably plays m4a/AAC; webm/opus is only a last resort.
+    val m4a = audioFormats.filter { it.optString("mimeType").contains("audio/mp4") }
+        .sortedBy { it.optInt("bitrate") }
+    val otherAudio = audioFormats.filterNot { it.optString("mimeType").contains("audio/mp4") }
+        .sortedBy { it.optInt("bitrate") }
     if (audioOnly) {
-        val audioFormats = (0 until adaptive.length()).mapNotNull { adaptive.optJSONObject(it) }
-            .filter { it.optString("url").isNotBlank() && it.optString("mimeType").startsWith("audio/") }
-        // MediaPlayer reliably plays m4a/AAC; webm/opus is only a last resort.
-        val m4a = audioFormats.filter { it.optString("mimeType").contains("audio/mp4") }
-            .sortedBy { it.optInt("bitrate") }
-        val other = audioFormats.filterNot { it.optString("mimeType").contains("audio/mp4") }
-            .sortedBy { it.optInt("bitrate") }
         val ordered = when (quality) {
-            "גבוהה" -> m4a.reversed() + other.reversed()
-            // Regular, low and automatic all start from the lightest audio
-            // stream so weak reception can actually begin playback.
-            else -> m4a + other
+            "גבוהה" -> m4a.reversed() + otherAudio.reversed()
+            else -> m4a + otherAudio
         }
-        return ordered.map { it.optString("url") to 0 }.filter { it.first.isNotBlank() }.distinctBy { it.first }
+        return ordered.map { Triple(it.optString("url"), 0, "") }
+            .filter { it.first.isNotBlank() }.distinctBy { it.first }
     }
+    // Pair every adaptive picture stream with the lightest m4a sound
+    // stream. This is the normal shape of a lesson today: separate
+    // video and audio files and no combined progressive file at all.
+    // Searching only for a combined file left most lessons unplayable;
+    // only the few lessons that still had one ever started.
+    val pairedAudioUrl = (m4a.firstOrNull() ?: otherAudio.firstOrNull())
+        ?.optString("url").orEmpty()
+    val adaptiveVideo = adaptiveList
+        .filter { it.optString("mimeType").startsWith("video/") && pairedAudioUrl.isNotBlank() }
+        // Prefer AVC mp4, which every phone decodes in hardware;
+        // VP9/AV1 stay as fallbacks after it at the same height.
+        .sortedWith(compareBy(
+            { it.optInt("height") },
+            { if (it.optString("mimeType").contains("video/mp4")) 0 else 1 },
+            { it.optInt("bitrate") }
+        ))
     val formats = streaming.optJSONArray("formats") ?: JSONArray()
     val progressive = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
         .filter { it.optString("url").isNotBlank() && it.optString("mimeType").contains("video/mp4") }
@@ -1389,28 +1431,32 @@ private fun pickStreamUrls(streaming: JSONObject, quality: String, audioOnly: Bo
     val maxHeight = when (quality) {
         "גבוהה" -> 1080
         "נמוכה" -> 240
-        // Automatic may step up to 480p once the buffer is healthy;
-        // it still starts on the lightest format in the ordering below.
         "אוטומטית" -> 480
         else -> 360
     }
-    val atOrBelow = progressive.filter { it.optInt("height") in 1..maxHeight }
-    val above = progressive.filter { it.optInt("height") > maxHeight }
+    // Combined files need no pairing; adaptive files carry their
+    // sound stream along. Both compete by height so the lightest
+    // usable picture still starts first on weak reception.
+    val combined = progressive.map { Triple(it.optString("url"), it.optInt("height"), "") }
+    val paired = adaptiveVideo.map {
+        Triple(it.optString("url"), it.optInt("height"), pairedAudioUrl)
+    }
+    val all = (combined + paired)
+        .filter { it.first.isNotBlank() && it.second > 0 }
+        .distinctBy { it.first }
+        .sortedWith(compareBy({ it.second }, { if (it.third.isBlank()) 0 else 1 }))
+    val atOrBelow = all.filter { it.second in 1..maxHeight }
+    val above = all.filter { it.second > maxHeight }
     val hls = streaming.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
-    fun fmt(f: JSONObject) = f.optString("url") to f.optInt("height")
     val ordered = when (quality) {
         "גבוהה" ->
-            // Signed HLS is the only high-quality route some clients offer.
-            listOfNotNull(hls?.let { it to 1080 }) + atOrBelow.reversed().map(::fmt) + above.map(::fmt)
+            listOfNotNull(hls?.let { Triple(it, 1080, "") }) + atOrBelow.reversed() + above
         "אוטומטית", "נמוכה" ->
-            // Start on the lightest stream (144p/240p) so even a long
-            // lesson begins within seconds on weak reception; higher
-            // formats stay as fallbacks and for the automatic step-up.
-            atOrBelow.map(::fmt) + above.map(::fmt) + listOfNotNull(hls?.let { it to 1080 })
+            atOrBelow + above + listOfNotNull(hls?.let { Triple(it, 1080, "") })
         else ->
-            atOrBelow.reversed().map(::fmt) + above.map(::fmt) + listOfNotNull(hls?.let { it to 1080 })
+            atOrBelow.reversed() + above + listOfNotNull(hls?.let { Triple(it, 1080, "") })
     }
-    return ordered.filter { it.first.isNotBlank() }.distinctBy { it.first }
+    return ordered.distinctBy { it.first }
 }
 
 /** Visitor id from YouTube's public home page, like a normal browser session. */
@@ -1440,10 +1486,13 @@ private fun fetchDirectStreamCandidates(videoId: String, quality: String = "או
     // app used to surface as "אין נתוני הפעלה".
     data class PlayerClient(val name: String, val id: Int, val version: String, val userAgent: String)
     val clients = listOf(
-        PlayerClient("ANDROID_VR", 28, "1.65.10",
-            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
+        // IOS first: in live checks it returned usable adaptive
+        // streams for every lesson, while ANDROID_VR was bot-blocked
+        // and ANDROID returned formats without URLs.
         PlayerClient("IOS", 5, "20.49.6",
             "com.google.ios.youtube/20.49.6 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X;)"),
+        PlayerClient("ANDROID_VR", 28, "1.65.10",
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
         PlayerClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER", 85, "2.0",
             "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36"),
         PlayerClient("WEB_EMBEDDED_PLAYER", 56, "1.20241201.01.00",
@@ -1544,9 +1593,9 @@ private fun fetchDirectStreamCandidates(videoId: String, quality: String = "או
                 val urls = pickStreamUrls(streaming, quality, audioOnly)
                 if (urls.isNotEmpty()) {
                     successfulClients++
-                    urls.forEach { (url, height) ->
+                    urls.forEach { (url, height, audioUrl) ->
                         if (collected.none { it.url == url }) {
-                            collected += StreamCandidate(url, clientSpec.userAgent, height)
+                            collected += StreamCandidate(url, clientSpec.userAgent, height, audioUrl)
                         }
                     }
                     // Start as soon as one client gave a usable set of
@@ -1580,11 +1629,12 @@ private fun fetchDirectStreamCandidates(videoId: String, quality: String = "או
         if (streaming != null) {
             val urls = pickStreamUrls(streaming, quality, audioOnly)
             if (urls.isNotEmpty()) {
-                return urls.map { (url, height) ->
+                return urls.map { (url, height, audioUrl) ->
                     StreamCandidate(
                         url,
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                        height
+                        height,
+                        audioUrl
                     )
                 }
             }
